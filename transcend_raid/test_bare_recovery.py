@@ -25,6 +25,8 @@ cmd=${0##*/}
 echo "$cmd $*" >> "$LOG"
 case "$cmd:$1" in
     mdadm:--examine) cat "$INVENTORY"; [ "$SCENARIO" != examine ];;
+    mdadm:--detail) cat "$RUNNING"; [ "$SCENARIO" != detail ];;
+    mdadm:--stop) [ "$SCENARIO" != stop ];;
     mdadm:--assemble)
         for arg do
             case "$arg" in --config=*) cat "${arg#--config=}" > "$LOG.config";; esac
@@ -69,14 +71,15 @@ class BareRecoveryTests(unittest.TestCase):
         for cmd in ("mdadm", "btrfs", "blkid", "udevadm", "mount", "sleep"):
             (self.bin / cmd).symlink_to(stub)
 
-    def run_recipe(self, inventory, scenario="ok"):
+    def run_recipe(self, inventory, scenario="ok", running=()):
         log = self.root / "commands"
         inventory_file = self.root / "inventory"
         inventory_file.write_text("\n".join(inventory) + "\n")
+        (self.root / "running").write_text("".join(line + "\n" for line in running))
         command = OPENING.replace("tank /mnt/recovery", 'alpha "$DEST"')
         command += "\n" + PUBLISHED + "RECOVER\n"
         env = dict(os.environ, PATH=str(self.bin), TMPDIR=str(self.root), LOG=str(log),
-                   INVENTORY=str(inventory_file), SCENARIO=scenario, DEST=str(self.root / "mounted pool"))
+                   INVENTORY=str(inventory_file), RUNNING=str(self.root / "running"), SCENARIO=scenario, DEST=str(self.root / "mounted pool"))
         result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=5)
         self.assertEqual(list(self.root.glob("transcend-recover.*")), [])
         return result, log.read_text().splitlines()
@@ -103,13 +106,40 @@ class BareRecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = [f"ARRAY /dev/md/alpha_z0 UUID={FIRST}", f"ARRAY /dev/md/alpha_z1 UUID={SECOND}"]
         self.assertEqual((self.root / "commands.config").read_text().splitlines(), expected)
-        self.assertTrue(next(c for c in commands if c.startswith("mdadm --assemble")).endswith("--run /dev/md/alpha_z0 /dev/md/alpha_z1"))
+        self.assertEqual(self.started(commands), ["/dev/md/alpha_z0", "/dev/md/alpha_z1"])
         self.assertIn("btrfs device scan /dev/md/alpha_z0 /dev/md/alpha_z1", commands)
         self.assertIn("btrfs device ready /dev/md/alpha_z0", commands)
         self.assertTrue(any(c.startswith("mount -t btrfs /dev/md/alpha_z0 ") for c in commands))
 
+    @staticmethod
+    def started(commands):
+        return [c.rsplit(" --run ", 1)[1] for c in commands if c.startswith("mdadm --assemble")]
+
+    def test_an_array_that_runs_is_used_under_the_name_it_has(self):
+        """The usual case: at boot Linux has started every array that has all its drives."""
+        running = [f"ARRAY /dev/md/alpha_z0 metadata=1.2 UUID={FIRST}", f"ARRAY /dev/md/127 metadata=1.2 UUID={SECOND.upper()}"]
+        result, commands = self.run_recipe([OWN, ZONE1], running=running)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.started(commands), [c for c in commands if c.startswith("mdadm --stop")]), ([], []))
+        self.assertIn("btrfs device scan /dev/md/alpha_z0 /dev/md/127", commands)
+
+    def test_an_array_that_waits_for_a_missing_drive_is_stopped_and_started_without_it(self):
+        third = "aaaaaaaa:bbbbbbbb:cccccccc:dddddddd"
+        running = [f"INACTIVE-ARRAY /dev/md126 metadata=1.2 UUID={FIRST}", f"INACTIVE-ARRAY /dev/md125 metadata=1.2 UUID={third}",
+                   f"ARRAY /dev/md/other metadata=1.2 name=any:other UUID={third[::-1]}"]
+        result, commands = self.run_recipe([OWN, ZONE1], running=running)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in commands if c.startswith("mdadm --stop")], ["mdadm --stop /dev/md126"], "another pool's array stays as it is")
+        self.assertEqual(self.started(commands), ["/dev/md/alpha_z0", "/dev/md/alpha_z1"])
+        self.assertLess(commands.index("mdadm --stop /dev/md126"), next(n for n, c in enumerate(commands) if c.startswith("mdadm --assemble")))
+
+    def test_an_array_that_cannot_be_stopped_ends_it(self):
+        result, commands = self.run_recipe([OWN], "stop", [f"INACTIVE-ARRAY /dev/md126 metadata=1.2 UUID={FIRST}"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.started(commands), [])
+
     def test_command_failures_stop_before_next_step(self):
-        for scenario, forbidden in (("examine", "mdadm --assemble"), ("assemble", "udevadm"),
+        for scenario, forbidden in (("examine", "mdadm --assemble"), ("detail", "mdadm --assemble"), ("assemble", "udevadm"),
                                     ("settle", "blkid"), ("mismatch", "btrfs"), ("scan", "mount")):
             with self.subTest(scenario=scenario):
                 result, commands = self.run_recipe([OWN, ZONE1], scenario)

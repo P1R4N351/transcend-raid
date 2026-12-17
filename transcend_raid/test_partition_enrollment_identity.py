@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import transcend_ops as ops
 import transcend_ops_ext as ext
+import transcend_rebind as rebind
 import transcend_sys as tsys
 
 MIB = 1024 * 1024
@@ -55,8 +56,11 @@ class EnrollmentIdentityTests(TestCase):
                              ("_widen_existing_zone", None), ("cmd_status", {})):
             self.stack.enter_context(patch.object(ops, name, return_value=result))
         save = self.stack.enter_context(patch.object(ops, "save_state"))
+        self.stack.enter_context(patch.object(rebind, "_partition_inventory", return_value=[]))
         ops.cmd_add(pool="trtest", device="/dev/loop5", state_dir="/tmp", loop_only=True, force_wipe=False)
-        save.assert_called_once()
+        # The journal is saved before the table and again after it; the last save commits the add.
+        self.assertGreaterEqual(save.call_count, 2)
+        self.assertNotIn("pending_add", save.call_args.args[2])
         self.assert_written_identity([save.call_args.args[2]["drives"][-1]])
 
     def test_replacement_persists_the_same_uuid_written_to_each_partition(self):

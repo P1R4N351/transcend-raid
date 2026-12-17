@@ -291,11 +291,11 @@ def boot_parts(state, zone):
     return parts
 
 
-def fallback_boot_device(state, zone, active_fn, loop_only):
+def fallback_boot_device(state, zone, active_fn, loop_only, start=None):
     """Verify journaled components before assembling only the original or committed recovery MD."""
     receipt = state["pending_reclaim"]
     fallback = receipt["fallback"]
     quarantine_members(state, zone, receipt, active_fn, clean=True)
     allowed = {receipt["md_uuid"], fallback.get("recovery_uuid"), None}
     signs = _verified_signatures(state, zone["members"], receipt, allowed)
-    return removal.pending_boot_device(dict(state, pending_remove=fallback), zone, list(signs), active_fn, loop_only)
+    return removal.pending_boot_device(dict(state, pending_remove=fallback), zone, list(signs), active_fn, loop_only, start=start)

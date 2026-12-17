@@ -91,6 +91,16 @@ class PartialClearTests(unittest.TestCase):
         self.unlink.assert_not_called()
         self.commands.assert_not_called()
 
+    def test_partial_holder_release_rechecks_missing_btrfs_owner_before_stopping(self):
+        from subprocess import CompletedProcess
+        from test_btrfs_missing_devices import HEADER, FIRST
+
+        # Reproduce the mounted owner's disappearance after the first evacuation check.
+        with (patch.object(resume, "_membership", return_value=False),
+              patch.object(resume, "btrfs_device_list", sysops.btrfs_device_list),
+              patch.object(sysops, "run_cmd", return_value=CompletedProcess([], 0, HEADER + FIRST, ""))):
+            self.assert_refused_before_stop()
+
     def test_observation_reads_identity_and_preserves_journal_with_no_effects(self):
         before = deepcopy(self.state)
         self.assertEqual(self.inspect(), (True, self.device))

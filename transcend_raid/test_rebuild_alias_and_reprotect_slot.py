@@ -14,6 +14,7 @@ import transcend_rebuild_alias as rebuild_alias
 import transcend_reclaim as reclaim
 import transcend_retired as retired
 import transcend_sys as tsys
+from test_btrfs_missing_devices import mounted_kernel
 from test_reclaim_registered_recovery import RegisteredRecoveryTests
 MIB = 1024 * 1024
 from transcend_sys import TranscendSysError
@@ -217,6 +218,7 @@ class RebuildAliasTests(TestCase):
 
     def unregister_owner(self):
         self.registered.remove((9, self.device))
+        self.kernel.set_roster(self.state["btrfs_uuid"], self.registered)
         info = self.tmp / self.state["btrfs_uuid"] / "devinfo/9"
         (info / "missing").unlink()
         info.rmdir()
@@ -355,6 +357,7 @@ class RebuildAliasTests(TestCase):
 
     def test_foreign_ambiguous_or_conflicting_map_reservations_refuse_stop(self):
         self.parked_precreate_fixture()
+        (self.tmp / "md140").mkdir()
         records = (f"md140 1.2 old-uu {self.md_path}\n",
                    f"md126 1.2 stranger {self.md_path}\n",
                    f"md126 1.2 old-uu {self.md_path}\nmd126 1.2 old-uu {self.md_path}\n",
@@ -514,7 +517,7 @@ class RebuildAliasTests(TestCase):
             mocks.enter_context(patch.object(ops, "load_state", return_value=self.state))
             mocks.enter_context(patch.object(ops, "_resolve_zone_parts", return_value=[]))
             mocks.enter_context(patch.object(ops, "_active_md_members", side_effect=self.active))
-            mocks.enter_context(patch.object(ops, "assemble_owned_zone", side_effect=lambda pool, zone, *args: zone["md_path"]))
+            mocks.enter_context(patch.object(ops, "assemble_owned_zone", side_effect=lambda pool, zone, *args, **_: zone["md_path"]))
             mount = mocks.enter_context(patch.object(ops, "_scan_and_mount_pool", return_value=self.state["btrfs_uuid"]))
             mocks.enter_context(patch.object(ops, "cmd_status", return_value={"mounted": True}))
             mocks.enter_context(patch.object(rebuild_alias.os, "makedirs"))
@@ -554,13 +557,14 @@ class RebuildAliasTests(TestCase):
                       "parts": {"d3": "g-d3", "d4": "g-d4"}, "remaining": {"1": 7, "2": 8}}
         self.state["pending_remove"] = self.owner
         self.registered = [(7, "/dev/md120"), (8, "/dev/md121"), (9, self.device)]
+        self.kernel = mounted_kernel(self, self.state["btrfs_uuid"], self.registered)
         info = self.tmp / self.state["btrfs_uuid"] / "devinfo"
         for devid, _ in self.registered:
             entry = info / str(devid)
             entry.mkdir(parents=True)
             (entry / "missing").write_text("0")
         self.roster.side_effect = self.read_roster
-        self.mocks.enter_context(patch.object(retired, "BTRFS_SYSFS", self.tmp))
+        self.mocks.enter_context(patch.object(tsys, "BTRFS_SYSFS", self.tmp))
         self.mocks.enter_context(patch.object(removal, "_mounted_fsid", return_value=self.state["btrfs_uuid"]))
         self.mocks.enter_context(patch.object(removal, "_verify_recovery_fs_idle"))
         self.mocks.enter_context(patch.object(removal, "btrfs_device_list", side_effect=lambda *a, **k: self.registered))
@@ -618,7 +622,10 @@ class RebuildAliasTests(TestCase):
                      [expected[0], (8, "/dev/md144"), expected[2]], expected[:-1], expected[1:],
                      expected + [(10, "/dev/md143")], expected[:2] + [(11, self.device)]):
             self.registered[:] = rows
+            self.kernel.set_roster(self.state["btrfs_uuid"], rows)
             with self.subTest(rows=rows):
+                if rows[0] == (8, "/dev/md120"):
+                    self.assertIsNotNone(self.read_roster(self.state, {4: self.device}))
                 self.assertTrue(self.attempt_binding())
         self.release.assert_not_called()
 
@@ -1136,7 +1143,7 @@ class ReprotectSlotAndGuardTests(TestCase):
         with patch.object(ops, "btrfs_device_count", return_value=2), patch.object(ops, "evacuate_btrfs_device"), \
              patch.object(ops, "stop_md_zone"), patch.object(ops, "run_cmd", side_effect=lambda a, **k: cmds.append(a) or Mock(returncode=0)), \
              patch.object(ops, "create_md_zone", return_value="/dev/md126") as mk:
-            dropped = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d3"}, drive_by_id=by_id)
+            dropped = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d3"}, drive_by_id=by_id, save=lambda: None)
         self.assertIsNone(dropped)
         mk.assert_not_called()
         self.assertEqual([t["drive_id"] for t in state["unprotected_tails"]], ["d4", "d5"])
@@ -1145,7 +1152,7 @@ class ReprotectSlotAndGuardTests(TestCase):
         with patch.object(ops, "btrfs_device_count", return_value=2), patch.object(ops, "evacuate_btrfs_device"), \
              patch.object(ops, "stop_md_zone"), patch.object(ops, "run_cmd", side_effect=lambda a, **k: cmds.append(a) or Mock(returncode=0)), \
              patch.object(ops, "create_md_zone", return_value="/dev/md126") as mk:
-            rebuilt = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d6", "d3"}, drive_by_id=by_id)
+            rebuilt = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d6", "d3"}, drive_by_id=by_id, save=lambda: None)
         self.assertEqual(len(rebuilt["members"]), 3)
         self.assertLess(cmds.index(["wipefs", "-a", "/dev/md126"]), cmds.index(["btrfs", "device", "add", "-f", "/dev/md126", "/mnt/t"]))
 

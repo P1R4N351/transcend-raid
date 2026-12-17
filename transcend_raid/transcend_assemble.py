@@ -5,7 +5,13 @@ import re
 import time
 from uuid import UUID
 
-from transcend_sys import TranscendSysError, read_md_state, run_cmd
+import transcend_dirty_start as dirty
+from transcend_sys import (SETTLE_UDEV, TranscendSysError, operation_timeout_seconds, read_md_state, run_cmd,
+                           stop_unfinished_arrays)
+
+
+class MountFailed(TranscendSysError):
+    """The kernel did not mount the pool. Any other refusal comes before that and changes nothing."""
 
 
 def _fields(output):
@@ -22,12 +28,8 @@ def _md_identity(probe, device, name):
     return fields["MD_UUID"]
 
 
-def assemble_owned_zone(pool, zone, parts, active_members, loop_only):
-    """Accept an md device only when live membership agrees with its member superblocks."""
-    name = f"{pool}_z{zone['zone_idx']}"
-    path = zone["md_path"]
-    if path != f"/dev/md/{name}":
-        raise TranscendSysError(f"invalid saved zone path {path}")
+def _slices_of(parts, name, loop_only):
+    """The md UUID of each of these partitions that has a slice of an array with this name, by device node."""
     verified = {}
     for part in parts:
         if loop_only and not re.fullmatch(r"/dev/loop[0-9]+p[0-9]+", os.path.realpath(part)):
@@ -35,6 +37,26 @@ def assemble_owned_zone(pool, zone, parts, active_members, loop_only):
         identity = _md_identity("--examine", part, name)
         if identity:
             verified[os.path.realpath(part)] = identity
+    return verified
+
+
+def _is_slice_of(part, name, uuid):
+    """Whether this partition is a slice of the array with this name and UUID."""
+    try:
+        return _md_identity("--examine", part, name) == uuid
+    except TranscendSysError:
+        return False
+
+
+def assemble_owned_zone(pool, zone, parts, active_members, loop_only, backup=None, start=None):
+    """Accept an md device only when live membership agrees with its member superblocks. `backup` is the backup file
+    of a reshape that an interruption may have stopped in its critical section. `start` says what to do about an array
+    that was being written to when the power failed and that lacks a drive (transcend_dirty_start)."""
+    name = f"{pool}_z{zone['zone_idx']}"
+    path = zone["md_path"]
+    if path != f"/dev/md/{name}":
+        raise TranscendSysError(f"invalid saved zone path {path}")
+    verified = _slices_of(parts, name, loop_only)
     identities = set(verified.values())
     if len(identities) > 1:
         raise TranscendSysError(f"conflicting md UUIDs for {name}")
@@ -45,14 +67,20 @@ def assemble_owned_zone(pool, zone, parts, active_members, loop_only):
         return None
     uuid = identities.pop()
     if not live["present"]:
-        run_cmd(["mdadm", "--assemble", "--run", f"--uuid={uuid}", path, *verified], check=False)
-        run_cmd(["udevadm", "settle", "--timeout=10"])
+        stop_unfinished_arrays(list(verified), lambda part: _is_slice_of(part, name, uuid))
+        restore = [f"--backup-file={backup}"] if backup else []
+        # With a reshape to continue, mdadm forks its monitor: it runs detached so that it outlives this process.
+        log = os.path.splitext(backup)[0] + ".log" if backup else None
+        run_cmd(["mdadm", "--assemble", "--run", f"--uuid={uuid}", *restore, path, *verified], check=False, log_path=log)
+        run_cmd(SETTLE_UDEV)
         live = read_md_state(path)
+        if not live["present"] and start and dirty.start(zone, path, uuid, verified, start):
+            live = read_md_state(path)
         if not live["present"]:
             return None
     device = live["real_dev"]
     if _md_identity("--detail", device, name) != uuid:
-        raise TranscendSysError(f"active md UUID differs for {name}")
+        raise TranscendSysError(f"{device} has the name {name}, but is another array or unreadable. Stop that array, then run assemble again")
     members = active_members(device, strict=True)
     if not members or not members.issubset(verified):
         raise TranscendSysError(f"unverified active members in {name}")
@@ -109,8 +137,9 @@ def scan_and_mount_pool(pool, mountpoint, devices, expected):
         if mounted:
             raise TranscendSysError(f"destination {mountpoint} has a different Btrfs filesystem")
         run_cmd(["btrfs", "device", "scan", *devices])
-        run_cmd(["udevadm", "settle", "--timeout=10"])
-        result = run_cmd(["mount", "-t", "btrfs", devices[0], mountpoint], check=False)
+        run_cmd(SETTLE_UDEV)
+        # Btrfs reads every block group when it mounts, which takes minutes on a large pool of hard disks.
+        result = run_cmd(["mount", "-t", "btrfs", devices[0], mountpoint], check=False, timeout=operation_timeout_seconds())
         mounted = _mounted_fsid(mountpoint)
         if mounted == fsid:
             return fsid
@@ -118,4 +147,4 @@ def scan_and_mount_pool(pool, mountpoint, devices, expected):
             raise TranscendSysError(f"mounted filesystem at {mountpoint} has unexpected identity")
         if attempt == 0:
             time.sleep(1)
-    raise TranscendSysError(f"could not mount verified zones for {pool}: {result.stderr.strip()}")
+    raise MountFailed(f"could not mount verified zones for {pool}: {result.stderr.strip()}")

@@ -37,7 +37,8 @@ class ParkedReservationTests(TestCase):
         f = self.f
         f.registered.append((7, f.zone["md_path"]))
         f.uuids[f.zone["md_path"]] = "unrelated-live-owner"
-        info = f.root / "fsid/devinfo/7"
+        f.kernel.set_roster(f.state["btrfs_uuid"], f.registered)
+        info = f.root / f.state["btrfs_uuid"] / "devinfo/7"
         info.mkdir()
         (info / "missing").write_text("0")
         self.assertIsNotNone(retired._mounted_members(f.state, {}))

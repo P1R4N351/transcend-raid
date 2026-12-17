@@ -1,0 +1,211 @@
+"""Mutation arms for test_relayout_run.py: each removes one guard or one step of the zone-split executor, its journal
+or its wiring into the commands."""
+
+RUN = "transcend_relayout_run.py"
+OPS = "transcend_ops.py"
+HEADROOM = '    if usage["used_bytes"] > int(remaining * margin) or usage["free_est_bytes"] < zone["usable_bytes"]:'
+ENOSPC_RAISE = '        if not last.endswith(ENOSPC) or not zone_registered(state, journal, helpers):\n            raise'
+HOLDER = ('        if (not holder.startswith("md") or "/dev/" + holder in used or helpers["holders"]("/dev/" + holder)\n'
+          '                or not _zone_array(state, journal, holder, names, helpers)):')
+GONE = '    if not extra <= gone:\n        return False'
+UNREADABLE = "        # An array that cannot be identified is not taken for the zone's array.\n        return False"
+PART_SAVE = '                ext._drop_claimed_tails(state, dict(piece, member_ids=[did]))\n                save()'
+DRIVE_CHECK = ('        assert all(did not in piece["slots"] or did in _ready(state, piece, helpers) '
+               'for piece in journal["pieces"]), \\\n'
+               '            f"{did} carries every partition the split planned for it"')
+BOOT_PIECE = ('        if device and removal.array_uuid("--detail", device) == piece["md_uuid"] and '
+              '_carries_pool_fs(state, device):')
+STATUS_VIEW = '    view = relayout_view(state) if pool_state == "PROTECTED" and not pending else None'
+
+RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
+    # What must hold before a split is recorded.
+    ("split_headroom_counts_the_used_bytes", RUN, HEADROOM, '    if usage["free_est_bytes"] < zone["usable_bytes"]:', True),
+    ("split_headroom_needs_room_for_the_zone", RUN, HEADROOM, '    if usage["used_bytes"] > int(remaining * margin):', True),
+    ("split_headroom_leaves_the_zone_itself_out", RUN,
+     '    remaining = sum(z["usable_bytes"] for z in state["zones"] if z["zone_idx"] != zone["zone_idx"])',
+     '    remaining = sum(z["usable_bytes"] for z in state["zones"])', True),
+    ("split_starts_only_when_btrfs_uses_exactly_the_zones", RUN,
+     '    if set(roster) != {*others.values(), real} or len(roster) != len(state["zones"]):', '    if False:', True),
+    ("split_starts_only_on_the_pools_filesystem", RUN,
+     '    if not fsid or state.get("btrfs_uuid") not in (None, fsid):', '    if False:', True),
+    ("split_identifies_every_member_first", RUN,
+     '    if len(set(parts.values())) != len(parts) or any(helpers["member_md"](m["part_path"]) != uuid for m in zone["members"]):',
+     '    if False:', True),
+    ("split_checks_every_zone_is_healthy_first", RUN,
+     '        ext.verify_zone_healthy(zone, helpers["read_md_state"], helpers["active_md_members"],\n'
+     '                                f"relayout {state[\'pool\']}")', '        pass', True),
+    ("split_checks_headroom_first", RUN,
+     '    check_headroom(state, zone, helpers["btrfs_usage"](state["mountpoint"]), margin)', '    pass', True),
+    ("split_needs_a_state_with_zone_offsets", RUN, '    if planner.relayout_view(state) is None:', '    if False:', True),
+    # What is written ahead.
+    ("split_is_saved_before_its_first_command", RUN,
+     '        if journal is None:\n            return None\n        save()', '        if journal is None:\n            return None', True),
+    ("split_takes_its_zone_numbers_for_good", RUN, '    state["next_zone_idx"] = first + len(pieces)', '    pass', True),
+    ("split_numbers_pieces_past_every_zone", RUN,
+     '    first = max(int(state.get("next_zone_idx", 0)), max(z["zone_idx"] for z in state["zones"]) + 1)',
+     '    first = int(state.get("next_zone_idx", 0))', True),
+    ("split_numbers_pieces_past_retired_numbers", RUN,
+     '    first = max(int(state.get("next_zone_idx", 0)), max(z["zone_idx"] for z in state["zones"]) + 1)',
+     '    first = max(z["zone_idx"] for z in state["zones"]) + 1', True),
+    ("split_plans_deletions_by_the_guid_on_disk", RUN,
+     '                part.update(zone_idx=None, partuuid=parts[member["drive_id"]])', '                part.update(zone_idx=None)', True),
+    ("split_plans_every_piece", RUN,
+     '    for n, piece in enumerate(plan["pieces"]):', '    for n, piece in enumerate(plan["pieces"][:2]):', True),
+    ("split_gives_each_piece_a_uuid_of_its_own", RUN,
+     '"member_ids": list(piece["member_ids"]), "md_uuid": ext.fresh_md_uuid(), "slots": slots})',
+     '"member_ids": list(piece["member_ids"]), "md_uuid": "00000000:00000000:00000000:00000000", "slots": slots})', True),
+    # The evacuation and its rerun.
+    ("rerun_checks_the_mounted_filesystem", RUN, '    if helpers["mounted_fsid"](mountpoint) != journal["fsid"]:', '    if False:', True),
+    ("rerun_checks_the_other_zones_device_ids", RUN,
+     '    if set(others) != set(remaining) or any(by_id.get(devid) != others[i] for i, devid in remaining.items()):',
+     '    if False:', True),
+    ("rerun_refuses_an_unidentified_btrfs_device", RUN, '    if extra not in ([], [own]):', '    if False:', True),
+    ("evacuation_drops_the_split_on_an_unhealthy_pool", RUN, '    trouble = _unhealthy(state, helpers)', '    trouble = None', True),
+    ("evacuation_checks_the_arrays_uuid", RUN,
+     '    if helpers["array_uuid"]("--detail", real) != journal["uuid"]:', '    if False:', True),
+    ("evacuation_drops_the_split_when_space_runs_out", RUN, ENOSPC_RAISE, '        if True:\n            raise', True),
+    ("evacuation_drops_only_while_btrfs_still_has_the_zone", RUN, ENOSPC_RAISE,
+     '        if not last.endswith(ENOSPC):\n            raise', True),
+    ("evacuated_zone_leaves_the_saved_zones", RUN,
+     '    state["zones"] = [z for z in state["zones"] if z is not zone]', '    pass', True),
+    ("evacuated_slices_become_unattached", RUN, '                part["zone_idx"] = None', '                pass', True),
+    ("evacuation_is_saved_before_the_array_stops", RUN,
+     '        ext.record_phase(journal, "evacuated", save)', '        journal["phase"] = "evacuated"', True),
+    # Stopping and clearing the old array.
+    ("clear_checks_each_slices_guid", RUN,
+     '    if helpers["partition_id"](state["pool"], member) != journal["parts"][did]:', '    if False:', True),
+    ("clear_refuses_another_arrays_superblock", RUN, '    if found not in (None, journal["uuid"]):', '    if False:', True),
+    ("clear_never_stops_a_btrfs_device", RUN, HOLDER,
+     '        if (not holder.startswith("md") or helpers["holders"]("/dev/" + holder)\n'
+     '                or not _zone_array(state, journal, holder, names, helpers)):', True),
+    ("clear_stops_only_arrays_made_of_the_old_slices", RUN, HOLDER,
+     '        if not holder.startswith("md") or "/dev/" + holder in used or helpers["holders"]("/dev/" + holder):', True),
+    ("clear_stops_only_md_arrays", RUN, HOLDER,
+     '        if ("/dev/" + holder in used or helpers["holders"]("/dev/" + holder)\n'
+     '                or not _zone_array(state, journal, holder, names, helpers)):', True),
+    ("clear_stops_nothing_that_something_is_built_on", RUN, HOLDER,
+     '        if (not holder.startswith("md") or "/dev/" + holder in used\n'
+     '                or not _zone_array(state, journal, holder, names, helpers)):', True),
+    # A member of the evacuated zone that failed or left while that zone's array was assembled.
+    ("clear_stops_the_zones_array_that_still_lists_a_gone_member", RUN, GONE, '    if extra:\n        return False', True),
+    ("only_a_gone_members_slice_may_stay_in_the_zones_array", RUN, GONE, '    if False:\n        return False', True),
+    ("a_gone_members_slice_needs_the_zones_uuid", RUN,
+     '        return helpers["array_uuid"]("--detail", "/dev/" + holder) == journal["uuid"]', '        return True', True),
+    ("an_array_that_cannot_be_identified_is_not_the_zones", RUN, UNREADABLE,
+     "        # An array that cannot be identified is not taken for the zone's array.\n        return True", True),
+    ("a_detached_members_slice_is_known_by_its_last_node", RUN,
+     '    return os.path.basename(path.split("#detached-")[0])', '    return os.path.basename(path)', True),
+    ("clear_reads_the_superblock_back", RUN,
+     '            if _slice_signature(state, journal, member, helpers) is not None:', '            if False:', True),
+    ("clear_is_saved_before_the_tables_change", RUN,
+     '        ext.record_phase(journal, "cleared", save)', '        journal["phase"] = "cleared"', True),
+    # The partition tables.
+    ("tables_change_only_on_present_drives", RUN,
+     '        if not _present(drives[did], helpers):\n            continue\n        for piece in journal["pieces"]:',
+     '        for piece in journal["pieces"]:', True),
+    ("tables_are_read_before_they_change", RUN, 'plan=piece["slots"][did], adopt=True)', 'plan=piece["slots"][did], adopt=False)', True),
+    ("tails_a_piece_takes_are_pruned", RUN,
+     '                ext._drop_claimed_tails(state, dict(piece, member_ids=[did]))', '                pass', True),
+    ("each_new_partition_is_saved", RUN, PART_SAVE,
+     '                ext._drop_claimed_tails(state, dict(piece, member_ids=[did]))', True),
+    # Saving once per drive let a rerun judge a deletion against a table a later piece had changed.
+    ("a_partition_is_saved_before_the_drives_next_one", RUN, PART_SAVE + '\n' + DRIVE_CHECK,
+     '                ext._drop_claimed_tails(state, dict(piece, member_ids=[did]))\n' + DRIVE_CHECK + '\n        save()',
+     True),
+    ("tables_are_saved_before_the_pieces_are_built", RUN,
+     '        ext.record_phase(journal, "partitioned", save)', '        journal["phase"] = "partitioned"', True),
+    # Building the pieces.
+    ("piece_is_built_only_from_present_drives", RUN,
+     '    return [did for did in piece["member_ids"] if _present(drives[did], helpers) and any(',
+     '    return [did for did in piece["member_ids"] if any(', True),
+    ("piece_is_built_only_from_drives_that_carry_its_partition", RUN,
+     '        int(p["part_num"]) == int(piece["slots"][did]["part_num"]) and (p["start_byte"], p["span_bytes"]) == extent\n',
+     '        True\n', True),
+    ("piece_btrfs_uses_keeps_its_drives", RUN,
+     '    if not (uncertain and _in_use(state, piece, helpers)):', '    if True:', True),
+    ("piece_drives_are_saved_before_its_array_exists", RUN,
+     '            piece.update(build_ids=ids, phase="partitioned")\n            if uncertain:\n'
+     '                piece["md_uuid"] = ext.fresh_md_uuid()\n            save()',
+     '            piece.update(build_ids=ids, phase="partitioned")\n            if uncertain:\n'
+     '                piece["md_uuid"] = ext.fresh_md_uuid()', True),
+    ("piece_rebuilt_from_other_drives_gets_a_new_uuid", RUN,
+     '            if uncertain:\n                piece["md_uuid"] = ext.fresh_md_uuid()',
+     '            if False:\n                piece["md_uuid"] = ext.fresh_md_uuid()', True),
+    ("dropped_piece_releases_an_earlier_array", RUN,
+     '    if piece.get("phase") and helpers["read_md_state"](md_path)["present"]:', '    if False:', True),
+    ("dropped_piece_clears_its_superblocks", RUN,
+     '        helpers["run_cmd"](["mdadm", "--zero-superblock", "--force", path], check=False)', '        pass', True),
+    ("dropped_piece_becomes_tails", RUN,
+     '    for did in ids:\n        num = piece["slots"][did]["part_num"]\n        path = ext.slice_of(state, did, num)',
+     '    for did in []:\n        num = piece["slots"][did]["part_num"]\n        path = ext.slice_of(state, did, num)', True),
+    ("built_piece_marks_its_partitions", RUN, '                part["zone_idx"] = zone["zone_idx"]', '                pass', True),
+    # Reprotect.
+    ("reprotect_drops_a_split_that_holds_its_data", RUN,
+     '    if journal["phase"] == "planned" and zone_registered(state, journal, helpers):\n        cancel(state, save)\n        return',
+     '    if False:\n        cancel(state, save)\n        return', True),
+    ("reprotect_may_load_a_pending_split", OPS,
+     '        state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True,\n'
+     '                                        allow_reprotect=True, allow_relayout=True)',
+     '        state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True,\n'
+     '                                        allow_reprotect=True)', True),
+    ("reprotect_settles_a_pending_split", OPS,
+     '            relayout_run.settle(state, _relayout_helpers(), save)', '            pass', True),
+    ("reprotect_marks_lost_drives_before_it_settles", OPS,
+     '            survivors()\n            relayout_run.settle(',
+     '            relayout_run.settle(', True),
+    # The gates and the reports.
+    ("other_commands_wait_for_a_split", OPS,
+     '    if state.get(relayout_journal.KEY) and not allow_relayout:', '    if False:', True),
+    ("free_partitions_are_not_accounted_during_a_split", "transcend_remove_resume.py",
+     '    if state.get("pending_relayout"):', '    if False:', True),
+    ("status_plans_no_split_while_one_is_pending", OPS, STATUS_VIEW,
+     '    view = relayout_view(state) if pool_state == "PROTECTED" else None', True),
+    ("status_reports_the_pending_split", OPS,
+     '    return {"relayout": view, **relayout_journal.report(state)}', '    return {"relayout": view}', True),
+    ("scrub_waits_for_a_split", OPS,
+     '    if state.get(relayout_journal.KEY):\n        raise TranscendSysError(relayout_journal.refusal(state))\n    mountpoint = state["mountpoint"]',
+     '    mountpoint = state["mountpoint"]', True),
+    ("monitor_only_alerts_during_a_split", OPS,
+     '    if st.get("pending_replace") or st.get("pending_add") or st.get(relayout_journal.KEY):',
+     '    if st.get("pending_replace") or st.get("pending_add"):', True),
+    ("relayout_needs_a_mounted_pool", OPS,
+     '            raise TranscendSysError(f"pool {pool} must be mounted at {state[\'mountpoint\']} to relayout")', '            pass', True),
+    ("relayout_reports_what_it_split", OPS, '    status["relayout_done"] = done', '    pass', True),
+    ("relayout_command_passes_the_margin", "transcendraid.py",
+     'return cmd_relayout(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)',
+     'return cmd_relayout(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)', True),
+    ("status_text_shows_a_pending_split", "transcendraid.py",
+     '    if data.get("relayout_status"):', '    if False:', True),
+    ("rebind_allows_the_planned_deletions", "transcend_rebind.py",
+     '    planned = set(relaying.planned_deletions(state))', '    planned = set()', True),
+    ("deletions_are_allowed_only_while_tables_change", "transcend_relayout_journal.py",
+     '    if not journal or journal["phase"] != "cleared":', '    if not journal:', True),
+    ("retired_slices_wait_for_a_split", "transcend_retired.py",
+     '    if any(state.get(key) for key in ("pending_reclaim", "pending_remove", "pending_reprotect", "pending_relayout")):',
+     '    if any(state.get(key) for key in ("pending_reclaim", "pending_remove", "pending_reprotect")):', True),
+    # Cold boot.
+    ("boot_takes_the_split_zone_through_its_own_path", OPS,
+     '        return _evacuating_boot_device(state, zone, candidates, loop_only, start=start)',
+     '        return _owned_boot_device(state, zone, candidates, loop_only, start=start)', True),
+    ("boot_offers_a_wiped_piece", OPS, '    devices.extend(_relayout_boot_devices(state, loop_only, start=start))', '    pass', True),
+    ("boot_mounts_the_split_zone_only_with_the_filesystem", OPS,
+     '    if device is None or not _carries_pool_fs(state, device):\n        return None\n    return device',
+     '    return device', True),
+    ("boot_mounts_a_piece_only_under_its_planned_uuid", OPS, BOOT_PIECE,
+     '        if device and _carries_pool_fs(state, device):', True),
+    ("boot_mounts_a_piece_only_with_the_filesystem", OPS, BOOT_PIECE,
+     '        if device and removal.array_uuid("--detail", device) == piece["md_uuid"]:', True),
+    ("boot_offers_only_wiped_pieces", "transcend_relayout_journal.py",
+     'if piece.get("phase") == "wiped"]', 'if piece.get("phase")]', True),
+    # The planner's block.
+    ("relayout_blocks_a_zone_with_recovery_records", "transcend_relayout.py",
+     '        elif _has_records(state, zone_by_idx[plan["zone_idx"]]):', '        elif False:', True),
+    ("relayout_blocks_on_a_recovery_receipt", "transcend_relayout.py",
+     'ZONE_RECORDS = ("recovery_name", "quarantine_cleanup")', 'ZONE_RECORDS = ("quarantine_cleanup",)', True),
+    ("relayout_blocks_on_a_deferred_quarantine_cleanup", "transcend_relayout.py",
+     'ZONE_RECORDS = ("recovery_name", "quarantine_cleanup")', 'ZONE_RECORDS = ("recovery_name",)', True),
+    ("relayout_blocks_on_a_quarantined_slot", "transcend_relayout.py",
+     '    return named or any(member.get("quarantined_slot") for member in zone["members"])', '    return named', True),
+    ("relayout_block_names_the_zone", "transcend_relayout.py",
+     '.get("zone_idx") == idx for drive in state["drives"]', '.get("zone_idx") is not None for drive in state["drives"]', True),
+]

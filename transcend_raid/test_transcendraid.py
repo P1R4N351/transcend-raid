@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and Math-by-Code verification suite for TranscendRAID (Delta #26 & #41)."""
+"""Unit tests for TranscendRAID's planner, device guard and commands."""
 from __future__ import annotations
 
 import os
@@ -79,12 +79,12 @@ class TranscendMathTests(unittest.TestCase):
             self.assertLessEqual(plan_d.protected_usable_bytes, ideal_d)
             self.assertGreaterEqual(plan_d.protected_usable_bytes, ideal_d - max_oh_d)
 
-    def test_caan_and_asymmetric_benchmarks(self) -> None:
+    def test_equal_and_asymmetric_benchmarks(self) -> None:
         """Verify concrete capacity gains over btrfs raid1 and plain mdadm."""
-        caan = [4 * TIB] * 5
-        self.assertEqual(ideal_sdr_usable(caan), 16 * TIB)
-        self.assertEqual(ideal_btrfs_raid1_usable(caan), 10 * TIB)
-        self.assertEqual(ideal_plain_md_usable(caan, "sdr"), 16 * TIB)
+        equal = [4 * TIB] * 5
+        self.assertEqual(ideal_sdr_usable(equal), 16 * TIB)
+        self.assertEqual(ideal_btrfs_raid1_usable(equal), 10 * TIB)
+        self.assertEqual(ideal_plain_md_usable(equal, "sdr"), 16 * TIB)
         mixed = [2 * TIB, 4 * TIB, 4 * TIB, 8 * TIB, 8 * TIB]
         self.assertEqual(ideal_sdr_usable(mixed), 18 * TIB)
         self.assertEqual(ideal_btrfs_raid1_usable(mixed), 13 * TIB)
@@ -150,16 +150,16 @@ class TranscendSafetyTests(unittest.TestCase):
         """Protected devices and non-trtest loop pools must raise TranscendSysError."""
         self.assertEqual(validate_pool_name("trtest01", True), "trtest01")
         with self.assertRaises(TranscendSysError):
-            validate_pool_name("caan_prod", True)
+            validate_pool_name("other_prod", True)
         fake_stat = mock.MagicMock(st_mode=stat.S_IFBLK | 0o600)
         with mock.patch("os.path.exists", return_value=True), mock.patch("os.stat", return_value=fake_stat):
             for bad in ("/dev/md0", "/dev/md127", "/dev/zd0", "/dev/zd16p1", "/dev/dm-3"):
                 with self.assertRaisesRegex(TranscendSysError, "refusing protected system device"):
                     validate_target_device(bad, loop_only=False)
-            for disk in ("/dev/nvme0n1", "/dev/vda", "/dev/sdb", "/dev/xvdc"):
-                self.assertIsNone(PROTECTED_DEV_RE.match(disk), disk)
             with self.assertRaisesRegex(TranscendSysError, "--loop-only refuses non-loop device"):
                 validate_target_device("/dev/sda", loop_only=True)
+            for disk in ("/dev/nvme0n1", "/dev/vda", "/dev/sdb", "/dev/xvdc"):
+                self.assertIsNone(PROTECTED_DEV_RE.match(disk), disk)
 
     def test_replace_parser_and_drive_lookup(self) -> None:
         """Verify replace CLI arguments and replaced/removed exclusion."""
@@ -262,7 +262,7 @@ class TranscendOpsTests(unittest.TestCase):
             "members": [{"drive_id": "d0", "part_path": "/dev/loop1p1", "part_num": 1}, {"drive_id": "d1", "part_path": "/dev/loop2p1", "part_num": 1}],
         }
         cmds: list[list[str]] = []
-        with mock.patch("transcend_ops.btrfs_usage", return_value={"device_size_bytes": 128 * MIB, "used_bytes": 0}),              mock.patch("transcend_ops.btrfs_device_count", return_value=1),              mock.patch("transcend_ops.btrfs_devid", return_value=1),              mock.patch("transcend_ops.wait_md_idle"),              mock.patch("transcend_ops.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv)):
+        with mock.patch("transcend_ops.btrfs_usage", return_value={"device_size_bytes": 128 * MIB, "used_bytes": 0}),              mock.patch("transcend_ops.btrfs_device_count", return_value=1),              mock.patch("transcend_ops.btrfs_devid", return_value=1),              mock.patch("transcend_ops.wait_md_idle"),              mock.patch("transcend_ops.block_size_bytes", return_value=1 << 30),              mock.patch("transcend_ops.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv)):
             _widen_existing_zone(
                 z=z, new_drive_id="d2", new_part_path="/dev/loop3p1", new_part_num=1,
                 redundancy="sdr", mountpoint="/tmp/mnt", state_dir="/tmp", pool="trtest_w",
@@ -274,12 +274,20 @@ class TranscendOpsTests(unittest.TestCase):
 
     def test_band_slices_and_tail_overlap_cleanup(self) -> None:
         """band_slices reuses existing partitioned partner; _ensure_tail_partition clears unattached overlap."""
+        def halves(start: int, span: int, _min_zone: int) -> list[tuple[int, int]]:
+            return [(start, span // 2), (start + span // 2, span // 2)]
+
+        quarters = [(380 * MIB + n * 64 * MIB, 64 * MIB) for n in range(4)]
         d_by_id = {
-            "d3": {"partitions": [{"part_num": 6, "start_byte": 380 * MIB, "span_bytes": 256 * MIB, "zone_idx": None}]},
+            "d3": {"partitions": [{"part_num": 6 + n, "start_byte": a, "span_bytes": w, "zone_idx": None}
+                                  for n, (a, w) in enumerate(quarters)]},
             "d7": {"partitions": []},
         }
-        res = band_slices(["d3", "d7"], d_by_id, 380 * MIB, 636 * MIB, 64 * MIB, lambda a, b, c: [(a, 64 * MIB)])
-        self.assertEqual(res, [(380 * MIB, 256 * MIB)])
+        self.assertEqual(band_slices(["d3", "d7"], d_by_id, 380 * MIB, 636 * MIB, 64 * MIB, halves), quarters)
+        # One slice over the whole band is wider than a fresh subdivision's pieces, so the band is cut afresh.
+        d_by_id["d3"]["partitions"] = [{"part_num": 6, "start_byte": 380 * MIB, "span_bytes": 256 * MIB, "zone_idx": None}]
+        self.assertEqual(band_slices(["d3", "d7"], d_by_id, 380 * MIB, 636 * MIB, 64 * MIB, halves),
+                         [(380 * MIB, 128 * MIB), (508 * MIB, 128 * MIB)])
         d_rec = {
             "drive_id": "d3", "path": "/dev/loop99",
             "partitions": [
@@ -318,9 +326,10 @@ class TranscendOpsTests(unittest.TestCase):
         }
         no_cmd = mock.patch("transcend_sys.run_cmd", side_effect=AssertionError("unexpected real subprocess"))
         with no_cmd, mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop3", 200 * MIB, "new")), \
-             mock.patch("transcend_ops_ext._setup_new_drive_for_replace", return_value=([], [], [], [], {"drive_id": "d5", "path": "/dev/loop3", "partitions": []}, [])), \
-             mock.patch("transcend_ops_ext._apply_replace_zones"):
+             mock.patch("transcend_ops_ext._setup_new_drive_for_replace", side_effect=KeyboardInterrupt) as m_reached, \
+             mock.patch("transcend_ops_ext._apply_replace_zones"), self.assertRaises(KeyboardInterrupt):
             cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers_ok)
+        m_reached.assert_called_once()
         self.assertEqual(s1["drives"][2]["status"], "failed")
         self.assertEqual(s1["drives"][2]["path"], "/dev/loop3#detached-d4")
         self.assertEqual(_find_drive_record(s1, "d4")["drive_id"], "d4")

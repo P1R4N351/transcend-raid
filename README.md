@@ -3,14 +3,18 @@
 Mixed-size drive pooling on Linux md RAID and Btrfs, packaged for
 [TranscendNAS](https://github.com/P1R4N351/TranscendNAS).
 
-TranscendRAID cuts the drives into zones where their sizes differ, splits
-large spans into smaller zones (it aims for 8 to 32 per pool) so that
-evacuating one zone needs little free space, builds one Linux md array per
-zone from the drives that reach it, and joins the arrays under one Btrfs
-filesystem (`-d single -m dup`). Each zone
-uses the widest layout its members allow: RAID5, or RAID1 for two members,
-with single redundancy (SDR); RAID6, or a three-way RAID1 for three members,
-with dual redundancy (DDR).
+**0.2.0 beta 1 is a pre-release for testing.** Keep a copy of the data
+elsewhere, and read [Known limitations](#known-limitations) first.
+
+TranscendRAID cuts the drives into zones, builds one Linux md array per zone
+from the drives that reach it, and joins the arrays under one Btrfs filesystem
+(`-d single -m dup`). Each zone uses the widest layout its members allow:
+RAID5, or RAID1 for two members, with single redundancy (SDR); RAID6, or a
+three-way RAID1 for three members, with dual redundancy (DDR).
+
+Zones end where a drive ends, and at the capacities that drives are sold in, so
+that a drive added later joins every zone below its own end. Large spans are
+cut further, so that emptying one zone for a rebuild needs little free space.
 
 | Drives | Redundancy | Protected | Unprotected | Plain md | Btrfs RAID1 |
 | --- | --- | --- | --- | --- | --- |
@@ -18,10 +22,23 @@ with dual redundancy (DDR).
 | 2T, 4T, 4T, 8T | DDR | 6T | 4T | 4T | 9T |
 | 4T, 4T, 4T, 4T, 4T | SDR | 16T | 0 | 16T | 10T |
 
-Figures are TiB, from `transcendraid --json plan` at upstream commit
-`230bc3c9`. Unprotected capacity is the part of the largest drive that no
-other drive reaches; it stays out of the filesystem until a drive of at
-least that size joins.
+Figures are TiB, from `transcendraid --json plan` of this version. Unprotected
+capacity is the part of the largest drive that no other drive reaches; it stays
+out of the filesystem until a drive of at least that size joins.
+
+## Install
+
+TranscendNAS carries the package in its image. On another Debian 13 system,
+download it from the
+[releases page](https://github.com/P1R4N351/transcend-raid/releases) and
+install it as root:
+
+```sh
+apt install ./transcend-raid_0.2.0-beta.1_all.deb
+```
+
+A pool created by 0.1 can be used as it is. Do not go back to 0.1 while an
+operation is pending: it does not know the new records.
 
 ## Commands
 
@@ -33,11 +50,18 @@ transcendraid add --pool tank --device /dev/sde
 transcendraid remove --pool tank --device d0
 transcendraid replace --pool tank --old d0 --new /dev/sdf
 transcendraid set-redundancy --pool tank --redundancy ddr
+transcendraid relayout --pool tank
 transcendraid reprotect --pool tank
 transcendraid monitor --pool tank
 transcendraid scrub --pool tank
 transcendraid assemble --pool tank --mountpoint /mnt/tank
 ```
+
+- `reprotect` rebuilds the degraded zones on the drives that are left, if they
+  have room. `monitor` runs it by itself when a drive fails.
+- `relayout` splits a zone in which a drive of an unusual size ends, so that
+  the drive's unused part joins the pool. `status` lists the splits that are
+  worth making.
 
 `/usr/sbin/transcendraid` keeps pool state in `/data/subsystems/transcendraid`,
 which TranscendNAS upgrades carry forward. Set `TRANSCENDRAID_STATE_DIR`, or
@@ -55,6 +79,57 @@ The package installs:
 
 On TranscendNAS the middleware's `transcendraid.pool.*` API wraps these
 commands and checks every disk against the boot pool and ZFS pools first.
+
+## After an interruption
+
+`add`, `replace`, `remove`, `relayout` and `reprotect` record each step before
+they take it. After a crash, a kill or a power failure:
+
+1. After a restart, `transcendraid-assemble.service` mounts the pool again. By
+   hand: `transcendraid assemble --pool tank --mountpoint /mnt/tank`.
+2. `transcendraid status --pool tank` names the operation that waits and the
+   command that finishes it.
+3. Run that command. It continues where it stopped. An interrupted `add` or
+   `replace` can also be finished on another disk. `remove` needs idle arrays:
+   after a power failure it refuses until md has finished its resync.
+
+While an operation waits, the other commands that change the pool refuse.
+`monitor` continues a `reprotect` by itself; for the others it exits 1.
+`set-redundancy` keeps no such record; see
+[Known limitations](#known-limitations).
+
+[docs/OPERATIONS.md](docs/OPERATIONS.md) describes every pending state, what
+the messages mean and what to do about them.
+
+## A drive that is missing at boot
+
+`assemble` waits up to 30 seconds for the drives that were in service, because
+a disk can take that long to spin up (`TRANSCENDRAID_DISK_WAIT_SEC` sets
+another limit). Then it starts the pool without the missing one, and the next
+`monitor` run rebuilds the zones on the drives that are left, if they have
+room. An SDR pool can do without one drive, a DDR pool without two.
+
+## After a power failure
+
+If the power fails while data is being written, md computes the parity of the
+arrays again at the next start. A zone that lacks a drive has nothing to
+compute it from. `assemble` then reads the headers of the drives that are left:
+
+- If the missing drive was out of service before the power failed, `assemble`
+  starts the zone without it.
+- If it was in service until then, `assemble` stops and names the drive. Attach
+  it and run `assemble` again: nothing is lost.
+- If that drive is gone, run `assemble` with `--without-missing`.
+
+A zone started without a drive can hold damaged blocks where data was being
+written, also in older files that share a stripe with that data. Btrfs finds
+them by their checksums. `status` names the zones to check until a `scrub` has
+ended without an error. If `scrub` reports damage, restore or delete the
+damaged files and run it again. This command lists them:
+
+```sh
+find /mnt/tank -type f ! -exec sh -c 'cat "$1" > /dev/null 2>&1' _ {} \; -print
+```
 
 ## Device guard
 
@@ -78,7 +153,7 @@ dest=$2
 case "$pool" in ''|[!a-z]*|*[!a-z0-9_-]*) echo "Invalid pool name: $pool" >&2; exit 1;; esac
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/transcend-recover.XXXXXXXX")
-trap 'rm -f "$tmp/inventory" "$tmp/md.conf"; rmdir "$tmp"' 0
+trap 'rm -f "$tmp/inventory" "$tmp/md.conf" "$tmp/running"; rmdir "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 mdadm --examine --brief --scan --config=partitions > "$tmp/inventory"
 awk -v pool="$pool" '
@@ -100,11 +175,22 @@ awk -v pool="$pool" '
         print "ARRAY /dev/md/" name " UUID=" uuid
     }
 ' "$tmp/inventory" > "$tmp/md.conf"
+[ -s "$tmp/md.conf" ] || { echo "No md arrays found for $pool" >&2; exit 1; }
+# At boot, Linux has started each array that has all its drives. It leaves the others inactive, and they keep the
+# drives they have. Use the first kind as it is; stop the second and start it without the missing drive.
+mdadm --detail --scan > "$tmp/running"
 set --
-while read -r kind device identity; do set -- "$@" "$device"; done < "$tmp/md.conf"
-[ "$#" -gt 0 ] || { echo "No md arrays found for $pool" >&2; exit 1; }
-mdadm --assemble --scan --config="$tmp/md.conf" --run "$@"
-udevadm settle --timeout=10
+while read -r kind device uuid; do
+    found=$(awk -v uuid="$uuid" '{ for (i = 3; i <= NF; i++) if (tolower($i) == tolower(uuid)) print $1, $2 }' "$tmp/running")
+    case "$found" in
+        "ARRAY "*) device=${found#ARRAY };;
+        *)
+            case "$found" in "INACTIVE-ARRAY "*) mdadm --stop "${found#INACTIVE-ARRAY }";; esac
+            mdadm --assemble --scan --config="$tmp/md.conf" --run "$device";;
+    esac
+    set -- "$@" "$device"
+done < "$tmp/md.conf"
+udevadm settle --timeout=90
 fsid=
 for device do
     type=$(blkid -p -s TYPE -o value "$device")
@@ -119,7 +205,7 @@ done
 mkdir -p -- "$dest"
 for attempt in 1 2; do
     btrfs device scan "$@"
-    udevadm settle --timeout=10
+    udevadm settle --timeout=90
     if btrfs device ready "$1" && mount -t btrfs "$1" "$dest"; then exit 0; fi
     if [ "$attempt" = 1 ]; then sleep 1; fi
 done
@@ -128,18 +214,32 @@ exit 1
 RECOVER
 ```
 
-## Known limitations at upstream commit 230bc3c9
+The procedure does not start an array that was being written to when the power
+failed and that lacks a drive. `transcendraid assemble` can do that.
 
+## Known limitations
+
+- `set-redundancy` cannot be resumed. If it is interrupted, the pool can fail
+  to mount after a restart, or stay `CRITICAL`, and no command finishes the
+  conversion. Convert a pool only when its data exists elsewhere.
+- A power failure while a zone lacks a drive can damage blocks that were being
+  written (see above). Files with copy-on-write switched off (`chattr +C`) have
+  no checksums, so damage in them is not found.
+- Btrfs keeps its metadata twice, but both copies can lie in the same zone. A
+  power failure that damages both copies of one block keeps the pool from
+  mounting. The tests never produced this; nothing rules it out.
+- `monitor` does not report that a scrub is due after a power failure; `status`
+  does.
+- If a drive that had left the pool is attached again at a restart while an
+  `add`, a `replace` or a `relayout` is unfinished, `status` can count zones as
+  missing. Detach that drive, restart, and run the unfinished command again.
 - There is no command to destroy or export a pool.
 - Pool state lives on the boot device. A reinstall that does not carry
   `/data/subsystems/transcendraid` forward loses TranscendRAID's records; the
   data stays readable with the recovery procedure above.
-- Re-protection saves its rebuilt zones only after the last one. If it stops
-  part-way, later runs can fail until the state is repaired.
-- A removal can keep waiting on a replacement array that can no longer
-  finish its build.
-- Tested on loop devices and in virtual machines. It has not yet run on
-  physical multi-disk hardware.
+- Tested on loop devices and virtual disks. It has not yet run on physical
+  multi-disk hardware. A drive that reports a write as done before it is safe
+  can lose more in a power failure than described here.
 
 ## Tests
 
@@ -148,6 +248,10 @@ cd transcend_raid && python3 -B -m pytest -q -p no:cacheprovider .
 ```
 
 The package build runs the same suite unless `DEB_BUILD_OPTIONS=nocheck`.
+`mutate_transcendraid.py` removes one guard or step after another and checks
+that the suite notices each time; it edits the source tree in place and
+restores it. `e2e_loopback_transcendraid.py` and `e2e_removal_monitor.py` run
+the commands on loop devices; run them as root in a virtual machine.
 
 ## License
 

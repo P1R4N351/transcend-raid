@@ -7,11 +7,17 @@ from pathlib import Path
 import transcend_quarantine as quarantine
 import transcend_retired as retired
 import transcend_remove_resume as removal
+import transcend_returning_alias as returning
+import transcend_returning_group as group
 from transcend_assemble import _md_identity, _shared_fsid
-from transcend_sys import TranscendSysError, part_path, read_md_state, remove_stopped_zone_link, run_cmd, zone_link_snapshot
+from transcend_sys import (SETTLE_UDEV, TranscendSysError, part_path, partlabel_path, read_md_state, remove_stopped_zone_link, run_cmd,
+                           zone_link_snapshot)
 
 
 MDADM_MAP = Path("/run/mdadm/map")
+CLASS_BLOCK = Path("/sys/class/block")
+RETIRED_STATUSES = ("removed", "failed", "replaced")
+MAX_RETURNED = 16  # slices of a parked claimant beyond its recorded ones; a zone has one slice per drive
 
 
 class LoopOnlyError(TranscendSysError):
@@ -31,12 +37,98 @@ def _records(state, zone):
     return result
 
 
+def _zone_uuid(zone, name):
+    """The one MD UUID that the zone's present, signed members carry under its name. None when none of them shows one,
+    when they disagree, or when one is signed for another name."""
+    found = set()
+    for member in zone.get("members", []):
+        path = os.path.realpath(member["part_path"])
+        if not os.path.exists(path):
+            continue
+        try:
+            identity = _md_identity("--examine", path, name)
+        except TranscendSysError:
+            return None
+        if identity:
+            found.add(identity)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _stale_claim(state, did, part, path, name, live, zone_idx):
+    """The present slice of a drive the pool no longer counts, as a record, while it carries an older array of this
+    zone: the PARTUUID the pool saved for it, and this zone's name with a UUID other than the live array's."""
+    member = dict(part, drive_id=did, part_path=path)
+    try:
+        if removal._partition_id(state["pool"], member) != part["partuuid"]:
+            return None
+        signed = _md_identity("--examine", path, name)
+        geometry = group.layout(path) if signed and signed != live else None
+    except TranscendSysError:
+        return None
+    if not signed or signed == live:
+        return None
+    return member, {"zone_idx": zone_idx, "part_num": part["part_num"], "md_uuid": signed,
+                    "parts": {did: part["partuuid"]}, "generations": {signed: geometry} if geometry else {}}
+
+
+def _stale_claims(state, zone):
+    """Slices that left this zone with a lost drive and still carry an older array of it. They have no record
+    of their own, so they are recognised by the band, the PARTUUID and the zone number saved with the partition, and by
+    the zone's name in their MD header. The number is the one that a removed or failed drive's slice still has, or the
+    one that a rebuild noted when the slice left the zone (left_zone), whatever the drive's status is now. A slice that
+    carries the live array is not stale. While a pending reprotect has not moved the zone yet, the zone is as it was
+    saved, and so are these slices. Once its recovery array is verified, that array stands for the zone."""
+    journal = _owner_journal(state, zone)
+    if journal:
+        if journal != state.get("pending_reprotect") or journal.get("phase") not in ("evacuate", "add"):
+            return []
+        zone = _journal_target(state, zone)[0]
+    if zone is None or (state.get("pending_reclaim") or {}).get("zone_idx") == zone["zone_idx"]:
+        return []
+    enrolled = {m["drive_id"] for m in zone.get("members", [])}
+    extent = (zone.get("start_byte"), zone.get("span_bytes"))
+    present = []
+    for drive in state.get("drives", []):
+        if drive["drive_id"] in enrolled:
+            continue
+        gone = drive.get("status") in ("removed", "failed")
+        for part in drive.get("partitions", []):
+            # A zone's rebuild can end before its lost drive is retired, so the zone a slice has left counts for any drive.
+            number = part.get("left_zone") if part.get("zone_idx") is None else part["zone_idx"] if gone else None
+            if (number == zone["zone_idx"] and part.get("partuuid")
+                    and (part.get("start_byte"), part.get("span_bytes")) == extent):
+                path = partlabel_path(f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}")
+                if path:
+                    present.append((drive["drive_id"], part, path))
+    name = f"{state['pool']}_z{zone['zone_idx']}"
+    live = _zone_uuid(zone, name) if present else None
+    if not live:
+        return []
+    claims = [_stale_claim(state, did, part, path, name, live, zone["zone_idx"]) for did, part, path in present]
+    return [claim for claim in claims if claim]
+
+
+def _displaced(state, zone):
+    """The slices known to carry an older array of this zone: those of cleanups that still wait, of name receipts, and of
+    drives that were lost without a record. A boot can park any of them under the zone's name, so a record about one
+    drive must not hide the slice of another. Where a removal or a fallback owns the zone, its own list describes the
+    slices that the cleanups describe too, and the cleanups decide. A pending reprotect's list does not overlap them."""
+    waiting, receipts, journal = _records(state, zone), returning.records(state, zone), _owner_journal(state, zone)
+    found = (waiting or receipts) if journal and journal != state.get("pending_reprotect") else waiting + receipts
+    slices = {}
+    for member, record in found + _stale_claims(state, zone):
+        slices.setdefault((member["drive_id"], member["part_num"]), (member, record))
+    return list(slices.values())
+
+
 def _verify_excluded_records(state, members, uu, records):
     """Verify the candidate array excludes retired slices and matches recorded survivor GUIDs."""
     guids = {m["drive_id"]: removal._partition_id(state["pool"], m) for m in members}
     if len(guids) != len(members) or len(set(guids.values())) != len(members):
         raise TranscendSysError("duplicate recovered member identities")
     for excluded, record in records:
+        if record.get("recovery_uuid") and (record["recovery_uuid"] != uu or record.get("fsid") != state["btrfs_uuid"]):
+            raise TranscendSysError("displaced MD differs from the recorded recovery identity")
         proof = record.get("evacuated")
         if (uu == record["md_uuid"] or excluded["drive_id"] in guids
                 or (proof and proof["fsid"] != state["btrfs_uuid"])):
@@ -61,6 +153,9 @@ def _owner_journal(state, zone):
     pending = state.get("pending_remove") or {}
     if pending.get("zone_idx") == idx:
         return pending
+    rebuild = state.get("pending_reprotect") or {}
+    if rebuild.get("zone_idx") == idx:
+        return rebuild
     receipt = state.get("pending_reclaim") or {}
     return (receipt.get("fallback") or {}) if receipt.get("zone_idx") == idx else {}
 
@@ -79,6 +174,10 @@ def _journal_matches_state(state, zone, journal):
         return (not state.get("pending_remove") and receipt.get("fallback") == journal
                 and receipt.get("md_uuid") == journal["uuid"] and receipt.get("parts") == parts
                 and receipt.get("drive_id") in parts and ids.issubset(parts))
+    if state.get("pending_reprotect") == journal:
+        # A zone rebuild removes no drive: its roster is the journaled slices, a subset of the saved members.
+        return (not state.get("pending_remove") and set(journal.get("roster") or []) == set(parts)
+                and set(parts).issubset(ids))
     return journal.get("drive_id") in parts and set(parts) == ids
 
 
@@ -109,24 +208,52 @@ def _journal_target(state, zone):
     return (chosen[0], chosen[2]) if chosen else (None, None)
 
 
-def _rebuild_name_holder(path):
-    """Resolve the canonical name, including a parked array known only to mdadm's map."""
-    link = os.path.realpath(path) if os.path.lexists(path) else None
+def _mapped_name_holder(path):
+    """The array for which mdadm's map reserves the name, as (device, UUID in the map), or (None, None). A row whose array
+    is gone reserves nothing: mdadm skips it and creates the new array (measured with v4.4)."""
     try:
         rows = [line.split() for line in MDADM_MAP.read_text().splitlines()]
     except FileNotFoundError:
         rows = []
-    named = [row for row in rows if row and row[-1] == path]
+    named = [row for row in rows if row and row[-1] == path and (quarantine.MD_SYSFS / row[0]).is_dir()]
     if not named:
+        return None, None
+    if len(named) != 1 or len(named[0]) != 4 or not re.fullmatch(r"md[0-9]+", named[0][0]):
+        raise TranscendSysError("ambiguous mdadm rebuild-name reservation")
+    return "/dev/" + named[0][0], named[0][2]
+
+
+def require_own_names(zones):
+    """Refuse a command that builds these zones again while the name of one is reserved for another array. mdadm creates
+    nothing under such a name, and by then the zone has been taken apart."""
+    for zone in zones:
+        path = zone["md_path"]
+        holder = _mapped_name_holder(path)[0]
+        if holder not in (None, os.path.realpath(path)):
+            raise TranscendSysError(f"{path} leads to {os.path.realpath(path)}, but mdadm reserves the name for {holder}, so "
+                                    "the zone cannot be built again. Run assemble, which stops an old array; if it cannot, detach the old drives")
+
+
+def _rebuild_name_holder(path):
+    """Resolve the canonical name, including a parked array known only to mdadm's map."""
+    link = os.path.realpath(path) if os.path.lexists(path) else None
+    device, mapped = _mapped_name_holder(path)
+    if not device:
         if link and not re.fullmatch(r"/dev/md[0-9]+", link):
             raise TranscendSysError("unexpected canonical rebuild-name holder")
         return link, None
-    if len(named) != 1 or len(named[0]) != 4 or not re.fullmatch(r"md[0-9]+", named[0][0]):
-        raise TranscendSysError("ambiguous mdadm rebuild-name reservation")
-    device = "/dev/" + named[0][0]
     if link and link != device:
         raise TranscendSysError("canonical name differs from mdadm's reservation")
-    return device, named[0][2]
+    return device, mapped
+
+
+def name_holders(path):
+    """Every array that has the zone's name. The link can lead to the zone's array while mdadm's map reserves the name for
+    an old one: assemble bound the link after a boot, and then an old drive was plugged in again."""
+    mapped, link = _mapped_name_holder(path)[0], os.path.realpath(path) if os.path.lexists(path) else None
+    if mapped and link and link != mapped:
+        return {link, mapped}
+    return {_rebuild_name_holder(path)[0]} - {None}
 
 
 def linked_retired_claim(state, zone):
@@ -177,6 +304,77 @@ def _blank_rebuild_evidence(state, zone, pending):
     return target["members"], recovery
 
 
+def _held_by_claimant(records, device):
+    """The retired slices a parked claimant holds. They are released together only when each is recorded once, all for
+    the same old array (retired._release_orphan checks that before the stop)."""
+    held = [(p, r) for p, r in records if os.path.exists(p["part_path"])
+            and quarantine._holders(p["part_path"]) == {os.path.basename(device)}]
+    if not held:
+        raise TranscendSysError("cannot identify the retired rebuild-name claimant")
+    return held
+
+
+def _partuuid(path):
+    """The one GPT PARTUUID lsblk reports for path, or None."""
+    found = run_cmd(["lsblk", "--nodeps", "--raw", "--noheadings", "--output", "PARTUUID", path]).stdout.split()
+    return found[0] if len(found) == 1 else None
+
+
+def _partition_band(path):
+    """(start_byte, span_bytes) of a partition, from sysfs (512-byte sectors)."""
+    root = CLASS_BLOCK / os.path.basename(path)
+    return int((root / "start").read_text()) * 512, int((root / "size").read_text()) * 512
+
+
+def _returned_slice(state, zone, path, record, device, pending):
+    """Why path, a further member of the parked claimant, is not a proven retired slice, or None when it is: exactly
+    one saved partition by PARTUUID, on a removed, failed or replaced drive, enrolled nowhere and outside the journal,
+    in this zone's band, labelled as that partition, with the retired array's md UUID, held only by the claimant."""
+    guid = _partuuid(path)
+    owners = [(d, p) for d in state["drives"] for p in d["partitions"] if guid and p.get("partuuid") == guid]
+    if len(owners) != 1:
+        return "matches no single saved partition"
+    drive, part = owners[0]
+    did, num = drive["drive_id"], part["part_num"]
+    if drive.get("status") not in RETIRED_STATUSES:
+        return f"belongs to {did}, whose status is {drive.get('status')}"
+    enrolled = {(m["drive_id"], m["part_num"]) for z in state["zones"] for m in z["members"]}
+    if (did, num) in enrolled or did in (pending.get("parts") or {}) or did == pending.get("drive_id"):
+        return f"is {did} partition {num}, which the pool still uses"
+    band = (part.get("start_byte"), part.get("span_bytes"))
+    if band != (zone["start_byte"], zone["span_bytes"]) or _partition_band(path) != band:
+        return f"is {did} partition {num}, outside zone {zone['zone_idx']}'s band"
+    if partlabel_path(f"{state['pool']}_{did}_p{num}") != os.path.realpath(path):
+        return f"does not carry the label of {did} partition {num}"
+    if removal._member_md(path) != record["md_uuid"]:
+        return "carries another md identity than the retired array"
+    if quarantine._holders(path) != {os.path.basename(device)}:
+        return "has other holders"
+    return None
+
+
+def _proven_returned_slices(state, zone, device, held, pending):
+    """The claimant's members beyond its recorded slices, each proven a retired slice of a drive that left the pool.
+    A slice that cannot be proven stops the release before anything is stopped, and is named."""
+    recorded = {os.path.basename(os.path.realpath(part["part_path"])) for part, _ in held}
+    roster = retired.MD_SYSFS / os.path.basename(device) / "slaves"
+    if not roster.is_dir():
+        return frozenset()  # _release_orphan reads the same roster and refuses an array it cannot see
+    slaves = sorted(entry.name for entry in roster.iterdir())
+    if not recorded.issubset(slaves) or len(slaves) > MAX_RETURNED + len(recorded):
+        raise TranscendSysError(f"cannot release the parked claimant {device}: its members are {slaves}")
+    returned = []
+    for slave in slaves:
+        if slave in recorded:
+            continue
+        reason = _returned_slice(state, zone, "/dev/" + slave, held[0][1], device, pending)
+        if reason:
+            raise TranscendSysError(f"cannot release the parked claimant {device} of {zone['md_path']}: /dev/{slave} "
+                                    f"{reason}; nothing was stopped")
+        returned.append("/dev/" + slave)
+    return frozenset(returned)
+
+
 def release_parked_rebuild_name(state, zone, pending, *, before_stop=None):
     """Free only the old, inactive claimant of the blank replacement array's exact name."""
     records = _records(state, zone)
@@ -188,10 +386,7 @@ def release_parked_rebuild_name(state, zone, pending, *, before_stop=None):
     claim = _rebuild_name_holder(zone["md_path"])
     if not claim[0]:
         return
-    held = [(p, r) for p, r in records if os.path.exists(p["part_path"])
-            and quarantine._holders(p["part_path"]) == {os.path.basename(claim[0])}]
-    if len(held) != 1:
-        raise TranscendSysError("cannot identify the retired rebuild-name claimant")
+    held = _held_by_claimant(records, claim[0])
     evidence = _blank_rebuild_evidence(state, zone, pending)
     checkpoint_uuids = {pending[k] for k in ("uuid", "new_uuid", "recovery_uuid") if pending.get(k)}
     roster = retired._mounted_members(state, {})
@@ -201,17 +396,19 @@ def release_parked_rebuild_name(state, zone, pending, *, before_stop=None):
     uu = record["md_uuid"]
     uuids = {uuid for _, uuid in roster.values()}
     enrolled = {(m["drive_id"], m["part_num"]) for z in state["zones"] for m in z["members"]}
-    if ((part["drive_id"], part["part_num"]) in enrolled or uu in checkpoint_uuids
-            or uuids.intersection(checkpoint_uuids | {uu}) or not _map_matches_component(claim[1], uu)
-            or _md_identity("--examine", part["part_path"], name) != uu):
+    if (uu in checkpoint_uuids or uuids.intersection(checkpoint_uuids | {uu}) or not _map_matches_component(claim[1], uu)
+            or any((p["drive_id"], p["part_num"]) in enrolled or _md_identity("--examine", p["part_path"], name) != uu
+                   for p, _ in held)):
         raise TranscendSysError("retired rebuild-name claimant conflicts with enrolled devices")
     _verify_excluded_records(state, evidence[0], evidence[1], held)
     quarantine._guid(state, part, record)
+    returned = _proven_returned_slices(state, zone, claim[0], held, pending)
     snapshot = zone_link_snapshot(zone["md_path"], claim[0])
     if (_rebuild_name_holder(zone["md_path"]) != claim
-            or not retired._release_orphan(state, part, record, {path for path, _ in roster.values()}, expected_device=claim[0], before_stop=before_stop)):
+            or not retired._release_orphan(state, part, record, {path for path, _ in roster.values()}, expected_device=claim[0],
+                                           before_stop=before_stop, covered=retired.covering(state, held), returned=returned)):
         raise TranscendSysError("cannot release the inactive retired rebuild-name claimant")
-    run_cmd(["udevadm", "settle", "--timeout=10"])
+    run_cmd(SETTLE_UDEV)
     remove_stopped_zone_link(zone["md_path"], snapshot)
     if (_rebuild_name_holder(zone["md_path"])[0] or removal._membership(state, zone, pending)
             or _blank_rebuild_evidence(state, zone, pending) != evidence):
@@ -454,14 +651,24 @@ def _scan_candidate(state, zone, device):
     return owner.get("phase") not in ("clear", "rebuild") or bool(owner.get("recovery_uuid"))
 
 
-def locate(state, zone, active_fn, loop_only=False):
-    """Find the running MD through enrolled component holders, independent of udev's suffix."""
+def lookup(state, zone):
+    """What locate goes by: the zone as its array should be now, and the slices that carry an older array of it. None when
+    there are no such slices or not every member is known; locate then leaves the zone alone."""
     target, _ = _journal_target(state, zone)
     if target is None:
         return None
-    records = _records(state, zone)
+    records = _displaced(state, zone)
     if not records or not target["members"] or any(m.get("quarantined_slot") for m in target["members"]):
         return None
+    return target, records
+
+
+def locate(state, zone, active_fn, loop_only=False):
+    """Find the running MD through enrolled component holders, independent of udev's suffix."""
+    found = lookup(state, zone)
+    if found is None:
+        return None
+    target, records = found
     holders = None
     for member in target["members"]:
         path = os.path.realpath(member["part_path"])
@@ -481,7 +688,8 @@ def locate(state, zone, active_fn, loop_only=False):
     if not re.fullmatch(r"md[0-9]+", name):
         return None
     device = "/dev/" + name
-    if device == os.path.realpath(zone["md_path"]):
+    if (device == os.path.realpath(zone["md_path"]) and _mapped_name_holder(zone["md_path"])[0] in (None, device)
+            and not (any(r.get("recovery_uuid") for _, r in records) and returning.names.manual(zone["md_path"]))):
         return None
     uuid = _verify_members(state, zone, device, records, active_fn)
     return device, uuid, records, _scan_candidate(state, zone, device)
@@ -518,8 +726,12 @@ def _verify_unregistered(state, zone, device, uuid, roster, actual):
 
 
 def _restore_name(state, zone, binding, roster, active_fn, actual):
-    """Release any parked orphan holder and bind canonical /dev/md/<pool>_z<idx> to device."""
+    """Release any parked orphan holder and bind canonical /dev/md/<pool>_z<idx> to device. Returns a warning when the
+    name is bound but stays reserved for an old array."""
     device, uuid, records, scan = binding
+    if any(r.get("recovery_uuid") for _, r in records):
+        returning.restore(state, zone, binding, roster, active_fn, actual)
+        return None
     if _verify_members(state, zone, device, records, active_fn, roster) != uuid:
         raise TranscendSysError("recovered MD changed during mount")
     if scan:
@@ -527,12 +739,56 @@ def _restore_name(state, zone, binding, roster, active_fn, actual):
     else:
         _verify_unregistered(state, zone, device, uuid, roster, actual)
     registered = {dev for dev, _ in roster.values()}
+    # Two retired slices of the old array can share one parked holder of the name; it is released once.
+    covered = retired.covering(state, records)
     for member, record in records:
         if os.path.exists(member["part_path"]) and quarantine._holders(member["part_path"]):
             quarantine._guid(state, member, record)
-            if retired._release_orphan(state, member, record, registered):
+            if retired._release_orphan(state, member, record, registered, covered=covered):
                 run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
     path = zone["md_path"]
+    refused = _end_claim(state, zone, device, records, roster)
+    if refused and os.path.lexists(path) and os.path.realpath(path) != device:
+        raise TranscendSysError(f"canonical MD name is occupied: {refused}")
+    _bind_name(path, device)
+    return refused
+
+
+def _other_holder(path, device):
+    """The array other than the zone's live one that has the zone's name, by the link or only reserved in mdadm's map,
+    as (device, UUID in the map), or (None, None)."""
+    link = os.path.realpath(path) if os.path.lexists(path) else device
+    mapped = _mapped_name_holder(path)
+    if link != device:
+        return link, mapped[1] if mapped[0] == link else None
+    return (None, None) if mapped[0] == device else mapped
+
+
+def _end_claim(state, zone, device, records, roster):
+    """Stop the old array that has the zone's name. The release above stops only an array of one slice, and two drives
+    that were lost together come back as one array. While mdadm reserves the name for it, the zone cannot be built
+    again. Returns why the old array is still there, or None."""
+    path, claim = zone["md_path"], (None, None)
+
+    def recheck():
+        if _other_holder(path, device) != claim or group.claimants(records, claim[0]) != entries:
+            raise TranscendSysError("the old array changed before its release")
+    try:
+        claim = _other_holder(path, device)
+        if not claim[0]:
+            return None
+        entries, link = group.claimants(records, claim[0]), zone_link_snapshot(path, claim[0])
+        group.release(state, zone, entries, claim, roster, recheck)
+        run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
+        remove_stopped_zone_link(path, link)
+    except (OSError, TranscendSysError) as error:
+        return (f"{path} is still reserved for {'the old array ' + claim[0] if claim[0] else 'another array'} ({error}); detach "
+                "the old drives or stop that array, then run assemble again: until then the zone cannot be built again")
+    return None
+
+
+def _bind_name(path, device):
+    """Point the zone's canonical name at its live array."""
     if os.path.realpath(path) == device:
         return
     if os.path.lexists(path):
@@ -562,7 +818,9 @@ def restore(state, bindings, active_fn):
         idx = zone["zone_idx"]
         if idx in bindings:
             try:
-                _restore_name(state, zone, bindings[idx], roster, active_fn, actual)
+                warning = _restore_name(state, zone, bindings[idx], roster, active_fn, actual)
+                if warning:
+                    warnings.append(f"zone {idx}: {warning}")
             except (OSError, TranscendSysError) as error:
                 warnings.append(f"zone {idx} name binding deferred: {error}")
     return warnings

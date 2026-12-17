@@ -5,4 +5,5 @@ After=local-fs.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/lib/transcend-raid/transcendraid.py --json scrub --pool %i
-TimeoutStartSec=21600
+# The scrub has the deadline of the tool's long operations.
+TimeoutStartSec=infinity

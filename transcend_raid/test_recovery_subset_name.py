@@ -9,9 +9,12 @@ import json
 import os
 
 import transcend_assemble as assemble
+from test_btrfs_missing_devices import FSID, mounted_kernel
+
 import transcend_rebuild_alias as alias
 import transcend_remove_resume as removal
 import transcend_retired as retired
+import transcend_sys as storage
 from transcend_sys import TranscendSysError
 
 
@@ -28,10 +31,10 @@ class RecoverySubsetTests(TestCase):
         self.members = [{"drive_id": d, "part_num": 1, "part_path": self.paths[d]} for d in ("d1", "d2", "d3")]
         self.zone = {"zone_idx": 3, "md_path": "/dev/md/trtest_z3", "raid_level": "raid5", "raid_devices": 3,
                      "start_byte": 0, "span_bytes": 128 * 1024 * 1024, "members": self.members}
-        self.state = {"pool": "trtest", "redundancy": "sdr", "btrfs_uuid": "fsid", "mountpoint": "/mnt/test",
+        self.state = {"pool": "trtest", "redundancy": "sdr", "btrfs_uuid": FSID, "mountpoint": "/mnt/test",
                       "zones": [{"zone_idx": 0, "md_path": "/dev/md100", "members": []}, self.zone], "drives": []}
         self.pending = {"zone_idx": 3, "uuid": "original", "new_uuid": "planned", "drive_id": "d2", "phase": "rebuild",
-                        "fsid": "fsid", "remaining": {"0": 4}, "parts": {d: "guid-" + d for d in ("d1", "d2", "d3")}}
+                        "fsid": FSID, "remaining": {"0": 4}, "parts": {d: "guid-" + d for d in ("d1", "d2", "d3")}}
         self.state["pending_remove"] = self.pending
         self.records = {"zone_idx": 3, "md_uuid": "parked", "part_num": 1, "parts": {d: "guid-" + d for d in self.paths}}
         self.make_disks()
@@ -54,7 +57,7 @@ class RecoverySubsetTests(TestCase):
     def make_kernel(self):
         self.map_file = self.root / "md-map"
         self.map_file.write_text("md114 1.2 parked /dev/md/trtest_z3\n")
-        info = self.root / "fsid/devinfo/4"
+        info = self.root / FSID / "devinfo/4"
         info.mkdir(parents=True)
         (info / "missing").write_text("0")
         kernel = self.root / "md114"
@@ -64,6 +67,7 @@ class RecoverySubsetTests(TestCase):
         (kernel / "md/array_state").write_text("inactive")
         self.holders = {self.paths["d0"]: {"md114"}}
         self.registered = [(4, "/dev/md100")]
+        self.kernel = mounted_kernel(self, FSID, self.registered)
         self.uuids = {"/dev/md100": "other-md", self.paths["d0"]: "parked"}
         self.writes = []
         self.saved = []
@@ -76,8 +80,9 @@ class RecoverySubsetTests(TestCase):
         lexists = os.path.lexists
         self.mock(alias.os.path, "lexists", side_effect=lambda p: False if p == self.zone["md_path"] else lexists(p))
         self.mock(retired, "MD_SYSFS", new=self.root)
-        self.mock(retired, "BTRFS_SYSFS", new=self.root)
-        self.mock(removal, "_mounted_fsid", return_value="fsid")
+        self.mock(alias.quarantine, "MD_SYSFS", new=self.root)
+        self.mock(storage, "BTRFS_SYSFS", new=self.root)
+        self.mock(removal, "_mounted_fsid", return_value=FSID)
         self.mock(removal, "_verify_recovery_fs_idle")
         self.mock(removal, "partlabel_path", side_effect=self.labels.get)
         self.mock(removal, "array_uuid", side_effect=lambda probe, path: self.uuids.get(path, self.signatures.get(path)))
@@ -85,7 +90,7 @@ class RecoverySubsetTests(TestCase):
         realpath = os.path.realpath
         self.mock(alias.os.path, "realpath", side_effect=lambda p: ("/dev/md120" if p == self.zone["md_path"] and "create" in self.writes else realpath(p)))
         self.mock(removal, "btrfs_device_list", side_effect=lambda *a, **k: list(self.registered))
-        self.mock(removal, "read_md_state", return_value={"present": False})
+        self.mock(removal, "read_md_state", side_effect=self.postcreate_geometry)
         self.mock(removal, "wait_md_idle")
         self.mock(alias.quarantine, "_holders", side_effect=lambda path: self.holders.get(path, set()))
         self.mock(assemble, "run_cmd", side_effect=self.md_export)
@@ -115,16 +120,22 @@ class RecoverySubsetTests(TestCase):
             self.holders[self.paths["d0"]].clear()
             self.map_file.unlink()
             self.after_stop()
-        elif args == ["udevadm", "settle", "--timeout=10"]:
+        elif args == ["udevadm", "settle", "--timeout=90"]:
             pass
         elif args == ["wipefs", "-a", "/dev/md120"]:
             self.writes.append("wipe-created-array")
         elif args[:3] == ["btrfs", "device", "add"] and args[-2:] == ["/dev/md120", "/mnt/test"]:
             self.registered.append((9, "/dev/md120"))
+            self.kernel.set_roster(FSID, self.registered)
             self.writes.append("register")
         else:
             self.fail(f"unexpected storage command {args}")
         return result
+
+    def postcreate_geometry(self, path):
+        if path == self.zone["md_path"] and "create" in self.writes:
+            return dict(present=True, real_dev="/dev/md120", level="raid1", raid_disks=2, sync_action="idle", degraded=0)
+        return {"present": False}
 
     def create_md(self, name, level, parts, *, md_uuid, members_cleared, use_bitmap):
         if self.map_file.exists():
@@ -135,6 +146,7 @@ class RecoverySubsetTests(TestCase):
         self.assertEqual(self.pending["recovery_member_ids"], ["d1", "d3"])
         self.assertTrue(members_cleared)
         self.uuids["/dev/md120"] = md_uuid
+        self.signatures.update(dict.fromkeys(parts, md_uuid))
         self.writes.append("create")
         return "/dev/md120"
 
@@ -155,7 +167,9 @@ class RecoverySubsetTests(TestCase):
     def reconcile(self):
         def save():
             self.saved.append((self.pending["recovery_uuid"], list(self.pending["recovery_member_ids"])))
-        return removal._reconcile_evacuated_zone(self.state, self.zone, self.pending, os.path.exists, Mock(return_value=set()), save)
+        def active(path, *, strict):
+            return {self.paths[d] for d in ("d1", "d3")} if path == "/dev/md120" else set()
+        return removal._reconcile_evacuated_zone(self.state, self.zone, self.pending, os.path.exists, active, save)
 
     def check_recovery(self):
         update = self.reconcile()
@@ -276,7 +290,7 @@ class RecoverySubsetTests(TestCase):
 
     def geometry_from_link(self, path):
         if path != self.zone["md_path"]:
-            return {"present": False}
+            return self.postcreate_geometry(path)
         linked = self.legacy_link.is_symlink()
         self.read_owner.append((linked, list(self.writes)))
         if linked:
@@ -284,7 +298,7 @@ class RecoverySubsetTests(TestCase):
             if dev == "/dev/md114":
                 raise TranscendSysError("inactive holder has no readable degraded count")
             return {"present": True, "real_dev": dev}
-        return {"present": False}
+        return self.postcreate_geometry(path)
 
     def test_releases_original_manual_link_before_reading_owner_geometry(self):
         self.manual_name()
@@ -331,6 +345,7 @@ class RecoverySubsetTests(TestCase):
 
     def test_conflicting_reservations_leave_original_link_and_journal(self):
         self.manual_name()
+        (self.root / "md222").mkdir()
         self.map_file.write_text("md114 1.2 parked /dev/md/trtest_z3\nmd222 1.2 foreign /dev/md/trtest_z3\n")
         self.assert_manual_refusal_preserves_checkpoint("/dev/md114")
 

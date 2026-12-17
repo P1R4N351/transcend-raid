@@ -42,7 +42,7 @@ class CleanupTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.multiple(harness, MD_DIR=self.aliases, SYS_BLOCK=self.sys, MOUNTINFO=self.mountinfo))
-        self.stack.enter_context(patch.object(harness, "assert_caan_untouched"))
+        self.stack.enter_context(patch.object(harness, "foreign_md0_identity"))
         self.stack.enter_context(patch.object(harness, "sh", side_effect=self.command))
 
     def command(self, argv):
@@ -141,7 +141,7 @@ class CleanupTests(unittest.TestCase):
 
     def test_phase_h_refuses_a_disappearing_foreign_array(self):
         before = ("foreign-uuid", "raid5", "3", ("sda1", "sdb1", "sdc1"))
-        harness.assert_caan_untouched.side_effect = [before, None]
+        harness.foreign_md0_identity.side_effect = [before, None]
         self.stack.enter_context(patch.object(harness.tempfile, "mkdtemp", return_value=str(self.root)))
         self.stack.enter_context(patch.object(harness, "_cleanup"))
         self.stack.enter_context(patch.object(harness, "_phase_a_init", side_effect=RuntimeError("stop")))

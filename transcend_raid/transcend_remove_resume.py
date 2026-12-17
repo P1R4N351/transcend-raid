@@ -3,10 +3,13 @@ import json
 import os
 from uuid import uuid4
 
+import transcend_member_faults as faults
+import transcend_recovery_identity as recovery
+
 from transcend_assemble import _mounted_fsid, _shared_fsid, assemble_owned_zone
 from transcend_math import compute_zone_usable, select_zone_geometry
 from transcend_remove import array_uuid, verify_remove_zone
-from transcend_sys import MD_SYSFS, md_dev_path, operation_timeout_seconds
+from transcend_sys import MD_SYSFS, SETTLE_UDEV, md_dev_path, operation_timeout_seconds
 from transcend_sys import (TranscendSysError, btrfs_device_list, create_md_zone, partlabel_path,
                            read_md_state, run_cmd, stop_md_zone, wait_md_idle, evacuate_btrfs_device)
 
@@ -188,7 +191,7 @@ def _rebuild(state, old, target, pending, active_members, save):
     if not live["present"]:
         if all(v == expected for v in signatures.values()):
             run_cmd(["mdadm", "--assemble", "--run", f"--uuid={expected}", target["md_path"], *paths])
-            run_cmd(["udevadm", "settle", "--timeout=10"])
+            run_cmd(SETTLE_UDEV)
         elif not any(signatures.values()) and not registered:
             create_md_zone(target["md_path"], target["raid_level"], paths, md_uuid=expected,
                            use_bitmap=(target["span_bytes"] >= 32 * 1024 * 1024), members_cleared=True)
@@ -217,6 +220,8 @@ def _rebuild(state, old, target, pending, active_members, save):
 def process_zone(state, zone, active_members, save):
     """Repeatable phases reconcile command effects even when the next state write was lost."""
     pending = state["pending_remove"]
+    if pending.get("recovery_uuid") or pending.get("recovery_member_ids"):
+        raise TranscendSysError("drive failure recovery is journaled; run reprotect to resume it")
     if pending["phase"] == "evacuate":
         if _membership(state, zone, pending):
             if verify_remove_zone(zone, state["mountpoint"], active_members) != pending["uuid"]:
@@ -252,6 +257,10 @@ def _pending_boot_target(state, zone, parts, pending):
         target = _rebuilt_for_members(state, zone, pending["recovery_member_ids"])
         if target is None:
             return None
+        if pending.get("attached_recovery_fault") and pending.get("phase") == "clear":
+            from transcend_recovery_successor import inactive_clear_target
+            if inactive_clear_target(state, zone, pending, target):
+                return None
         return target, [m["part_path"] for m in target["members"]], pending["recovery_uuid"]
     phase = pending.get("phase", "evacuate")
     if phase == "clear":
@@ -266,7 +275,7 @@ def _pending_boot_target(state, zone, parts, pending):
     raise TranscendSysError(f"unknown pending removal phase {phase}")
 
 
-def pending_boot_device(state, zone, parts, active_members, loop_only):
+def pending_boot_device(state, zone, parts, active_members, loop_only, start=None):
     """An evacuated or blank replacement array is never a Btrfs mount candidate."""
     pending = state["pending_remove"]
     chosen = _pending_boot_target(state, zone, parts, pending)
@@ -276,7 +285,7 @@ def pending_boot_device(state, zone, parts, active_members, loop_only):
     owned = [p for p in parts if os.path.exists(p) and _member_md(p) == expected]
     if not owned:
         return None
-    device = assemble_owned_zone(state["pool"], zone, owned, active_members, loop_only)
+    device = assemble_owned_zone(state["pool"], zone, owned, active_members, loop_only, start=start)
     if not device:
         return None
     if array_uuid("--detail", device) != expected:
@@ -405,10 +414,13 @@ def _surviving_zone_members(state, zone, drive_present_fn, active_members):
         st = read_md_state(other["md_path"])
         if st["present"]:
             other_active[other["zone_idx"]] = active_members(st["real_dev"], strict=True)
+    blocked = faults.excluded(state)
     survivors = []
     for member in zone["members"]:
         did = member["drive_id"]
         drv = drive_by_id.get(did)
+        if (did, member["part_num"]) in blocked:
+            continue  # md failed this slice, or it is quarantined
         if not drv or drv.get("status") in ("removed", "replaced", "failed") or not drive_present_fn(drv["path"]):
             continue
         by_lbl = partlabel_path(f"{state['pool']}_{did}_p{member['part_num']}")
@@ -430,21 +442,18 @@ def _reconcile_registered_zone(state, zone, pending, drive_present_fn, active_me
     if not live["present"] or live["sync_action"] != "idle":
         raise TranscendSysError(f"registered Btrfs zone {zone['md_path']} is missing or syncing")
     live_uuid = array_uuid("--detail", live["real_dev"])
-    active = active_members(live["real_dev"], strict=True)
-    if live_uuid == pending.get("uuid"):
-        expected = {os.path.realpath(m["part_path"]) for m in zone["members"]}
-        if not active or not active.issubset(expected):
-            raise TranscendSysError(f"unexpected active members on registered zone {zone['md_path']}")
-        return dict(zone, real_dev=live["real_dev"])
-    target = None
-    if live_uuid and live_uuid == pending.get("new_uuid"):
+    if pending.get("recovery_uuid") or pending.get("recovery_member_ids"):
+        target = recovery.target_for_receipt(state, zone, pending)
+        if live_uuid != pending["recovery_uuid"]:
+            raise TranscendSysError("registered array differs from the committed recovery UUID")
+    elif live_uuid == pending.get("uuid"):
+        target = zone
+    elif live_uuid and live_uuid == pending.get("new_uuid"):
         target = rebuilt_zone(state, zone, pending["drive_id"])
-    elif live_uuid and live_uuid == pending.get("recovery_uuid"):
-        target = _rebuilt_for_members(state, zone, pending.get("recovery_member_ids") or [])
+    else:
+        target = None
     if target is not None:
-        expected = {os.path.realpath(m["part_path"]) for m in target["members"]}
-        if live["level"] != target["raid_level"] or live["raid_disks"] != target["raid_devices"] or not active or not active.issubset(expected):
-            raise TranscendSysError(f"registered replacement geometry mismatch on {zone['md_path']}")
+        recovery.verify_device(state, target, pending, live["real_dev"], live_uuid, active_members, registered=True)
         return dict(target, real_dev=live["real_dev"])
     raise TranscendSysError(f"unrecognized md UUID {live_uuid} on registered pending zone {zone['md_path']}")
 
@@ -464,10 +473,13 @@ def _stop_evacuated_array(zone, allowed_uuids, active_members):
         raise TranscendSysError(f"evacuated md array {zone['md_path']} is still active")
 
 
-def _clear_evacuated_members(state, zone, pending, allowed_uuids, drive_present_fn):
+def _evacuated_components(state, zone, pending, allowed_uuids, drive_present_fn):
     """Verify PARTUUID + md UUID on all present zone members before clearing superblocks."""
     drive_by_id = {d["drive_id"]: d for d in state["drives"]}
     parts_map = pending.get("parts") or {}
+    ids = [m["drive_id"] for m in zone["members"]]
+    if "parts" in pending and (not all(parts_map.get(d) for d in ids) or len({parts_map[d] for d in ids}) != len(ids)):
+        raise TranscendSysError("incomplete or ambiguous partition identities in the evacuation journal")
     to_clear = []
     for member in zone["members"]:
         did = member["drive_id"]
@@ -484,6 +496,12 @@ def _clear_evacuated_members(state, zone, pending, allowed_uuids, drive_present_
             raise TranscendSysError(f"unexpected md UUID {sig} during degraded checkpoint recovery")
         if sig is not None:
             to_clear.append((did, m_lbl, sig))
+    return to_clear
+
+
+def _clear_evacuated_members(state, zone, pending, allowed_uuids, drive_present_fn):
+    parts_map = pending.get("parts") or {}
+    to_clear = _evacuated_components(state, zone, pending, allowed_uuids, drive_present_fn)
     for did, m_lbl, expected_sig in to_clear:
         if (did in parts_map and _partition_id(state["pool"], m_lbl) != parts_map[did]) or _member_md(m_lbl["part_path"]) != expected_sig:
             raise TranscendSysError(f"partition changed before superblock wipe at {m_lbl['part_path']}")
@@ -495,12 +513,15 @@ def _clear_evacuated_members(state, zone, pending, allowed_uuids, drive_present_
 def _save_survivor_checkpoint(pending, surv_members, save):
     """Persist the UUID and enrolled members before any new array can be created."""
     surv_ids = [m["drive_id"] for m in surv_members]
-    if not pending.get("recovery_uuid") or pending.get("recovery_member_ids") != surv_ids:
-        if not pending.get("recovery_uuid"):
-            rnd = uuid4().hex
-            pending["recovery_uuid"] = ":".join(rnd[n:n+8] for n in range(0, 32, 8))
-        pending["recovery_member_ids"] = surv_ids
-        save()
+    if pending.get("recovery_uuid"):
+        if pending.get("recovery_member_ids") != surv_ids:
+            raise TranscendSysError("survivors differ from the committed recovery roster")
+        return
+    rnd = uuid4().hex
+    pending["recovery_uuid"] = ":".join(rnd[n:n+8] for n in range(0, 32, 8))
+    pending["recovery_member_ids"] = surv_ids
+    save()
+
 
 
 def _release_linked_retired_zone(state, zone, pending, drive_present_fn, active_members, save):
@@ -512,7 +533,8 @@ def _release_linked_retired_zone(state, zone, pending, drive_present_fn, active_
     if not select_zone_geometry(len(members), state["redundancy"]):
         raise TranscendSysError("too few survivors to verify the parked recovery name")
     draft = dict(pending)
-    _save_survivor_checkpoint(draft, members, lambda: None)
+    if not draft.get("recovery_uuid"):
+        _save_survivor_checkpoint(draft, members, lambda: None)
     if pending is state.get("pending_remove"):
         proof_state = dict(state, pending_remove=draft)
     elif pending is (state.get("pending_reclaim") or {}).get("fallback"):
@@ -527,9 +549,38 @@ def _release_linked_retired_zone(state, zone, pending, drive_present_fn, active_
     release_parked_rebuild_name(proof_state, zone, draft, before_stop=persist)
 
 
+def _release_unprotected_tails(state, zone, members):
+    for member in members:
+        state["unprotected_tails"].append(dict(member, start_byte=zone["start_byte"], span_bytes=zone["span_bytes"]))
+
+
+def _prepare_committed_zone(state, zone, pending, allowed, drive_present_fn, active_members, save):
+    from transcend_recovery_successor import prepare
+    committed = recovery.target_for_receipt(state, zone, pending)
+    available = _surviving_zone_members(state, zone, drive_present_fn, active_members)
+    available_ids = {m["drive_id"] for m in available}
+    if set(pending["recovery_member_ids"]).issubset(available_ids):
+        recovery.retry_attached_fault(state, zone, pending, drive_present_fn, active_members, save)
+    if not pending.get("superseded_recoveries") and set(pending["recovery_member_ids"]).issubset(available_ids):
+        _evacuated_components(state, zone, pending, allowed, drive_present_fn)
+        return committed, allowed
+    if not prepare(state, zone, pending, available, drive_present_fn, active_members, save):
+        retained = [m for m in available if m["drive_id"] in pending["recovery_member_ids"]]
+        _release_unprotected_tails(state, zone, retained)
+        return None, set()
+    return recovery.target_for_receipt(state, zone, pending), {pending["recovery_uuid"]}
+
+
 def _reconcile_evacuated_zone(state, zone, pending, drive_present_fn, active_members, save, partial_released=False):
     """Rebuild an already-evacuated pending zone onto surviving members and add to Btrfs."""
     allowed = {pending[k] for k in ("uuid", "new_uuid", "recovery_uuid") if pending.get(k)}
+    committed = None
+    if pending.get("recovery_uuid") or pending.get("recovery_member_ids"):
+        committed, allowed = _prepare_committed_zone(state, zone, pending, allowed, drive_present_fn, active_members, save)
+        if committed is None:
+            return None
+    else:
+        _evacuated_components(state, zone, pending, allowed, drive_present_fn)
     if partial_released:
         import transcend_partial_clear
         if (read_md_state(zone["md_path"])["present"] or
@@ -537,27 +588,51 @@ def _reconcile_evacuated_zone(state, zone, pending, drive_present_fn, active_mem
             raise TranscendSysError("evacuated partial-clear array was reclaimed before clearing")
     else:
         _release_linked_retired_zone(state, zone, pending, drive_present_fn, active_members, save)
+        if committed is not None:
+            real = recovery.existing_device(state, zone, committed, pending)
+            if real:
+                return _register_recovery(state, zone, committed, pending, active_members, real)
         _stop_evacuated_array(zone, allowed, active_members)
-    _clear_evacuated_members(state, zone, pending, allowed, drive_present_fn)
     surv_members = _surviving_zone_members(state, zone, drive_present_fn, active_members)
+    if committed is not None:
+        surv_members = recovery.committed_survivors(surv_members, pending)
+    _clear_evacuated_members(state, committed or zone, pending, allowed, drive_present_fn)
     geom = select_zone_geometry(len(surv_members), state["redundancy"])
     if geom is None:
-        for member in surv_members:
-            state["unprotected_tails"].append(dict(member, start_byte=zone["start_byte"], span_bytes=zone["span_bytes"]))
+        _release_unprotected_tails(state, zone, surv_members)
         return None
+    return _create_evacuated_recovery(state, zone, pending, geom, surv_members, drive_present_fn, active_members, save)
+
+
+def _create_evacuated_recovery(state, zone, pending, geom, surv_members, drive_present_fn, active_members, save):
+    from transcend_recovery_successor import verify_blank_successor
     level, width = geom
     _save_survivor_checkpoint(pending, surv_members, save)
     _prepare_blank_rebuild(state, zone, pending)
+    if pending.get("superseded_recoveries") or pending.get("attached_recovery_fault"):
+        verify_blank_successor(state, zone, pending, drive_present_fn, active_members)
     md_uuid = pending["recovery_uuid"]
     md_path = zone.get("md_path") or md_dev_path(state["pool"], zone["zone_idx"])
     paths = [m["part_path"] for m in surv_members]
     real = create_md_zone(md_path, level, paths, md_uuid=md_uuid,
                           use_bitmap=(zone["span_bytes"] >= 32 * 1024 * 1024), members_cleared=True)
-    wait_md_idle(real)
-    run_cmd(["wipefs", "-a", real])
-    run_cmd(["btrfs", "device", "add", "-f", "--nodiscard", real, state["mountpoint"]], timeout=operation_timeout_seconds())
-    updated = dict(zone, md_path=md_path, real_dev=real, members=surv_members, raid_level=level,
+    updated = dict(zone, md_path=md_path, members=surv_members, raid_level=level,
                    raid_devices=width, usable_bytes=compute_zone_usable(zone["span_bytes"], level, width))
+    return _register_recovery(state, zone, updated, pending, active_members, real)
+
+
+def _register_recovery(state, zone, target, pending, active_members, real):
+    md_uuid = pending["recovery_uuid"]
+    wait_md_idle(real)
+    for command in (["wipefs", "-a", real], ["btrfs", "device", "add", "-f", "--nodiscard", real, state["mountpoint"]]):
+        if _membership(state, zone, pending):
+            raise TranscendSysError("recovery target was registered before the pending Btrfs operation")
+        recovery.verify_device(state, target, pending, real, md_uuid, active_members, registered=False)
+        if command[0] == "btrfs":
+            run_cmd(command, timeout=operation_timeout_seconds())
+        else:
+            run_cmd(command)
+    updated = dict(target, real_dev=real)
     if not _membership(state, zone, pending) or verify_remove_zone(updated, state["mountpoint"], active_members) != md_uuid:
         raise TranscendSysError("recovered Btrfs zone readback verification failed")
     return updated
@@ -572,18 +647,67 @@ def remember_released_slice(state, zone, pending):
     drive = next(d for d in state["drives"] if d["drive_id"] == did)
     for part in drive["partitions"]:
         if (part["start_byte"], part["span_bytes"]) == (zone["start_byte"], zone["span_bytes"]):
+            # A recovery rebuilt from surviving drives never cleared the excluded member.
+            if pending.get("recovery_uuid") and did not in pending["recovery_member_ids"]:
+                _retire_excluded_slice(part)
+                return
             part["released_partuuid"] = guid
             if pending.get("new_uuid"):
                 part["released_md_uuid"] = pending["new_uuid"]
             return
 
 
+def _retire_excluded_slice(part):
+    part.pop("released_partuuid", None)
+    part.pop("released_md_uuid", None)
+    part["reclaim_failed"] = True
+
+
+def _legacy_excluded_release(state, drive, part, zones):
+    """Recognize the stale planned release left alongside the recovered zone's exclusion."""
+    did = drive["drive_id"]
+    receipt = part.get("recovery_name") or {}
+    zone = zones.get(receipt.get("zone_idx"))
+    guid = part.get("released_partuuid")
+    if (not guid or not part.get("released_md_uuid") or not zone or part.get("zone_idx") is not None
+            or drive.get("status") not in ("failed", "removed", "replaced")):
+        return False
+    source = receipt.get("md_uuid")
+    recovered = receipt.get("recovery_uuid")
+    return (bool(source and recovered and receipt.get("fsid"))
+            and recovered not in (source, part["released_md_uuid"])
+            and (receipt["fsid"], receipt.get("part_num")) == (state.get("btrfs_uuid"), part["part_num"])
+            and (receipt.get("parts") or {}).get(did) == guid == part.get("partuuid", guid)
+            and (part.get("start_byte"), part.get("span_bytes")) == (zone["start_byte"], zone["span_bytes"])
+            and all(m["drive_id"] != did for m in zone["members"]))
+
+
+def _excluded_partitions(state):
+    zones = {z["zone_idx"]: z for z in state["zones"]}
+    excluded = set()
+    for drive in state["drives"]:
+        for part in drive["partitions"]:
+            if _legacy_excluded_release(state, drive, part, zones):
+                _retire_excluded_slice(part)
+            if part.get("reclaim_failed"):
+                excluded.add((drive["drive_id"], part["part_num"]))
+    return excluded
+
+
 def account_free_partitions(state):
     """Expose orphaned GPT slices from cancelled removals, including older saved pools."""
+    if state.get("pending_relayout"):
+        # The slices a pending split has evacuated, and the partitions of pieces it has not built yet, are not free.
+        return
     tails = state["unprotected_tails"]
     retired = {d["drive_id"] for d in state["drives"] if d.get("status") in ("removed", "failed", "replaced")}
-    tails[:] = [t for t in tails if t["drive_id"] not in retired]
+    excluded = _excluded_partitions(state)
     active = {(m["drive_id"], m["part_num"]) for z in state["zones"] for m in z["members"]}
+    # An older interrupted add could save an enrolled partition in both inventories.
+    enrolled = {(m["drive_id"], m["part_num"], z["start_byte"], z["span_bytes"])
+                for z in state["zones"] if "start_byte" in z and "span_bytes" in z for m in z["members"]}
+    tails[:] = [t for t in tails if t["drive_id"] not in retired and (t["drive_id"], t.get("part_num")) not in excluded
+                and (t["drive_id"], t.get("part_num"), t.get("start_byte"), t.get("span_bytes")) not in enrolled]
     for drv in state["drives"]:
         did = drv["drive_id"]
         if did in retired:
@@ -621,7 +745,8 @@ def released_slices_for_zone(state, zone, surviving_ids):
         if did not in surviving_ids or did in existing:
             continue
         for part in drv["partitions"]:
-            if (part.get("released_md_uuid") and part.get("released_partuuid") and part.get("zone_idx") is None and
+            if (not part.get("reclaim_failed") and part.get("released_md_uuid") and part.get("released_partuuid")
+                    and part.get("zone_idx") is None and
                     (part["start_byte"], part["span_bytes"]) == (zone["start_byte"], zone["span_bytes"])):
                 member = {"drive_id": did, "part_path": part["part_path"], "part_num": part["part_num"]}
                 check_released_slice(state["pool"], member, part["released_partuuid"])
@@ -661,13 +786,26 @@ def _verify_recovery_fs_idle(state, pending):
             raise TranscendSysError(f"filesystem operation in progress ({op}); retry after it finishes")
 
 
+def _commit_reconciled_zone(state, zone, updated, pending):
+    import transcend_returning_alias as returning
+    returning.remember(state, zone, updated, pending)
+    state["zones"] = [z for z in state["zones"] if z["zone_idx"] != zone["zone_idx"]]
+    if updated is not None:
+        state["zones"].append(updated)
+        state["zones"].sort(key=lambda item: item["zone_idx"])
+    state["btrfs_uuid"] = pending["fsid"]
+
+
 def reconcile_degraded_pending_remove(state, drive_present_fn, active_members, save):
     """Reconcile pending_remove only after confirming a drive/zone failed; refuse when healthy."""
     pending = state.get("pending_remove")
     if not pending:
         return
     import transcend_partial_clear
-    fault = _pool_degraded_during_remove(state, drive_present_fn, active_members)
+    committed = bool(pending.get("recovery_uuid") or pending.get("recovery_member_ids"))
+    if committed and pending.get("zone_idx") is None:
+        raise TranscendSysError("recovery checkpoint does not identify a zone")
+    fault = committed or _pool_degraded_during_remove(state, drive_present_fn, active_members)
     if not fault:
         raise TranscendSysError(
             f"pending drive removal {pending.get('drive_id')} in {state['pool']}: "
@@ -681,21 +819,21 @@ def reconcile_degraded_pending_remove(state, drive_present_fn, active_members, s
         if zone is None:
             raise TranscendSysError("pending removal zone is absent from saved state")
         pending = _normalize_pending_metadata(state, zone, pending, save)
+        import transcend_returning_alias as returning
+        returning.restore_mounted(state, zone, pending, active_members)
         registered = _membership(state, zone, pending)
         partial_released = isinstance(fault, transcend_partial_clear.KickedMemberFault)
         if partial_released:
             if registered:
                 raise TranscendSysError("partially cleared zone became registered during recovery")
+            faults.save_kicked(state, zone, fault, pending.get("uuid"), save)  # before release stops it
             transcend_partial_clear.release(state, zone, pending, active_members, fault=fault)
         if registered:
             updated = _reconcile_registered_zone(state, zone, pending, drive_present_fn, active_members)
         else:
             updated = _reconcile_evacuated_zone(state, zone, pending, drive_present_fn, active_members, save, partial_released)
-        state["zones"] = [z for z in state["zones"] if z["zone_idx"] != zidx]
-        if updated is not None:
-            state["zones"].append(updated)
-            state["zones"].sort(key=lambda item: item["zone_idx"])
-        state["btrfs_uuid"] = pending["fsid"]
+        _commit_reconciled_zone(state, zone, updated, pending)
+    faults.finalize(state)
     _sync_orphan_partitions(state, pending["drive_id"], drive_present_fn)
     state.pop("pending_remove", None)
     save()

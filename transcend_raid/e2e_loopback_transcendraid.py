@@ -80,7 +80,7 @@ def verify_payloads(mountpoint: str, expected: dict[str, str]) -> None:
             raise AssertionError(f"SHA-256 mismatch for {rel}: got {got}, want {want}")
 
 
-def assert_caan_untouched() -> tuple[str, str, str, tuple[str, ...]] | None:
+def foreign_md0_identity() -> tuple[str, str, str, tuple[str, ...]] | None:
     """Read md0 identity and geometry, refusing an inactive or degraded array."""
     device = SYS_BLOCK / "md0"
     if not device.exists():
@@ -316,7 +316,7 @@ dest=$2
 case "$pool" in ''|[!a-z]*|*[!a-z0-9_-]*) echo "Invalid pool name: $pool" >&2; exit 1;; esac
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/transcend-recover.XXXXXXXX")
-trap 'rm -f "$tmp/inventory" "$tmp/md.conf"; rmdir "$tmp"' 0
+trap 'rm -f "$tmp/inventory" "$tmp/md.conf" "$tmp/running"; rmdir "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 mdadm --examine --brief --scan --config=partitions > "$tmp/inventory"
 awk -v pool="$pool" '
@@ -338,11 +338,22 @@ awk -v pool="$pool" '
         print "ARRAY /dev/md/" name " UUID=" uuid
     }
 ' "$tmp/inventory" > "$tmp/md.conf"
+[ -s "$tmp/md.conf" ] || { echo "No md arrays found for $pool" >&2; exit 1; }
+# At boot, Linux has started each array that has all its drives. It leaves the others inactive, and they keep the
+# drives they have. Use the first kind as it is; stop the second and start it without the missing drive.
+mdadm --detail --scan > "$tmp/running"
 set --
-while read -r kind device identity; do set -- "$@" "$device"; done < "$tmp/md.conf"
-[ "$#" -gt 0 ] || { echo "No md arrays found for $pool" >&2; exit 1; }
-mdadm --assemble --scan --config="$tmp/md.conf" --run "$@"
-udevadm settle --timeout=10
+while read -r kind device uuid; do
+    found=$(awk -v uuid="$uuid" '{ for (i = 3; i <= NF; i++) if (tolower($i) == tolower(uuid)) print $1, $2 }' "$tmp/running")
+    case "$found" in
+        "ARRAY "*) device=${found#ARRAY };;
+        *)
+            case "$found" in "INACTIVE-ARRAY "*) mdadm --stop "${found#INACTIVE-ARRAY }";; esac
+            mdadm --assemble --scan --config="$tmp/md.conf" --run "$device";;
+    esac
+    set -- "$@" "$device"
+done < "$tmp/md.conf"
+udevadm settle --timeout=90
 fsid=
 for device do
     type=$(blkid -p -s TYPE -o value "$device")
@@ -357,7 +368,7 @@ done
 mkdir -p -- "$dest"
 for attempt in 1 2; do
     btrfs device scan "$@"
-    udevadm settle --timeout=10
+    udevadm settle --timeout=90
     if btrfs device ready "$1" && mount -t btrfs "$1" "$dest"; then exit 0; fi
     if [ "$attempt" = 1 ]; then sleep 1; fi
 done
@@ -558,7 +569,7 @@ def _cleanup(workdir: str, mnt_dir: str, pool: str) -> None:
 
 def main() -> int:
     """Execute 9-phase TranscendRAID kernel loopback E2E suite."""
-    foreign_array = assert_caan_untouched()
+    foreign_array = foreign_md0_identity()
     workdir = tempfile.mkdtemp(prefix="transcend-e2e-", dir="/var/tmp")
     state_dir = os.path.join(workdir, "state")
     mnt_dir = os.path.join(workdir, "mnt")
@@ -574,7 +585,7 @@ def main() -> int:
         _phase_g_assemble_and_bare_recovery(state_dir, mnt_dir, pool, imgs, loops, res_i, manifest)
     finally:
         _cleanup(workdir, mnt_dir, pool)
-        if assert_caan_untouched() != foreign_array:
+        if foreign_md0_identity() != foreign_array:
             raise RuntimeError("foreign array md0 changed during the test")
     print("PHASE_H PASS: test mounts, arrays and loops released; workspace removed")
     return 0

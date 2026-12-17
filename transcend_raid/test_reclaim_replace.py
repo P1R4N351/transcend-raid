@@ -117,6 +117,7 @@ class FullPoolReplacementTests(ReleasedPartitionFixture):
         self.mocks.enter_context(patch.object(ops, "read_md_state", return_value=self.live))
         self.mocks.enter_context(patch.object(ops, "pool_lock", return_value=ExitStack()))
         self.mocks.enter_context(patch.object(ext, "validate_target_device", return_value=(device, size, "")))
+        self.mocks.enter_context(patch.object(ops.rebind, "_partition_inventory", return_value=[]))
         self.checkpoints = []
         self.save_mock = self.mocks.enter_context(patch.object(ops, "save_state",
             side_effect=lambda sd, pool, state: self.checkpoints.append(deepcopy(state))))

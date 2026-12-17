@@ -49,7 +49,7 @@ def _replace_helpers(st: dict, active: set[str], md_state: dict) -> dict:
 
 class DegradedReplaceAndAddTests(unittest.TestCase):
     def test_replace_refuses_live_source_when_zone_degraded_or_syncing(self) -> None:
-        """Blocker A: replacing healthy d1 while d0 is missing fails closed before GPT writes."""
+        """Replacing healthy d1 while d0 is missing fails closed before GPT writes."""
         for target_dev, md_st in (
             ("/dev/loop4", {"present": True, "degraded": 1, "sync_action": "idle"}),
             ("/dev/loop0", {"present": True, "degraded": 1, "sync_action": "idle"}),
@@ -76,9 +76,10 @@ class DegradedReplaceAndAddTests(unittest.TestCase):
         helpers = _replace_helpers(st, {"/dev/loop1p1", "/dev/loop2p1", "/dev/loop3p1"}, {"present": True, "degraded": 1, "sync_action": "idle"})
         with mock.patch("transcend_sys.run_cmd", side_effect=AssertionError("unexpected subprocess")), \
              mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop4", 384 * MIB, "s4")), \
-             mock.patch("transcend_ops_ext._setup_new_drive_for_replace", return_value=(st["zones"], [], [], ["/dev/loop4p1"], {"drive_id": "d4", "path": "/dev/loop4", "partitions": [{"part_num": 1, "part_path": "/dev/loop4p1", "zone_idx": None}]}, [])) as m_setup, \
+             mock.patch("transcend_ops_ext._setup_new_drive_for_replace", side_effect=KeyboardInterrupt) as m_setup, \
              mock.patch("transcend_ops_ext._apply_replace_zones"):
-            ext.cmd_replace_impl(pool="trtest_deg", old_target="d0", new_device="/dev/loop4", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers)
+            with self.assertRaises(KeyboardInterrupt):
+                ext.cmd_replace_impl(pool="trtest_deg", old_target="d0", new_device="/dev/loop4", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers)
             self.assertEqual(m_setup.call_count, 1)
 
         st2 = copy.deepcopy(_degraded_pool_state())

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import transcend_remove_resume as removal
-from transcend_sys import MD_SYSFS, TranscendSysError, read_md_state, run_cmd
+from transcend_sys import AmbiguousLabelError, MD_SYSFS, TranscendSysError, read_md_state, run_cmd
 
 
 def _omitted(state, zone, receipt):
@@ -33,6 +33,33 @@ def _omitted(state, zone, receipt):
 def _guid(state, member, receipt):
     if removal._partition_id(state["pool"], member) != receipt["parts"][member["drive_id"]]:
         raise TranscendSysError(f"quarantined partition identity changed at {member['part_path']}")
+
+
+def current_path(state, drive, part):
+    """Where a saved partition is now. The rebind at load looks only for the drives that are still enrolled, so the
+    saved paths of a removed or replaced drive are whatever they were when it left: a detached mark, or a node that
+    may since have gone to another disk. For such a drive the GPT label decides, and a partition whose label is not
+    there, or is on a copy as well, is left alone as absent. _guid still proves the partition's GUID before anything is done with it."""
+    if drive.get("status") not in ("removed", "replaced"):
+        return part["part_path"]
+    try:
+        node = removal.partlabel_path(f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}")
+    except AmbiguousLabelError:
+        node = None
+    mark = "#detached-" + drive["drive_id"]
+    return node or (part["part_path"] if part["part_path"].endswith(mark) else part["part_path"] + mark)
+
+
+def contested(state, member):
+    """More than one saved partition record claims this member's slice: by drive and partition number, by node, or by
+    saved GUID. Every record counts, whatever it is eligible for. Two records for one slice do not say which of them is
+    right, so nothing may stop its array or clear its signature before they are corrected. Reads the saved state only."""
+    path = os.path.realpath(member["part_path"])
+    rows = [(drive["drive_id"], part) for drive in state.get("drives", []) for part in drive.get("partitions", [])]
+    claims = [part for did, part in rows if (did, part.get("part_num")) == (member["drive_id"], member.get("part_num"))
+              or os.path.realpath(part["part_path"]) == path]
+    guids = {part.get("partuuid") for part in (member, *claims)} - {None}
+    return len(claims) + sum(part.get("partuuid") in guids and not any(part is c for c in claims) for _, part in rows) > 1
 
 
 def _holders(path):
@@ -209,6 +236,8 @@ def _defer_zero_failure(path, error):
 
 def _clear(state, member, receipt):
     path = os.path.realpath(member["part_path"])
+    if contested(state, member):
+        return False
     _guid(state, member, receipt)
     if _holders(path):
         raise TranscendSysError(f"quarantined partition still held at {path}")

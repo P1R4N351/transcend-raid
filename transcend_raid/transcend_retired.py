@@ -1,13 +1,11 @@
 """Retry clearing excluded partitions after fully evacuating their MD zone."""
 import os
 import re
-from pathlib import Path
 
 import transcend_quarantine as quarantine
 import transcend_remove_resume as removal
+import transcend_sys as storage
 from transcend_sys import MD_SYSFS, TranscendSysError, run_cmd
-
-BTRFS_SYSFS = Path("/sys/fs/btrfs")
 
 
 def remember_evacuated(state, zone, receipt):
@@ -22,8 +20,9 @@ def remember_evacuated(state, zone, receipt):
 
 
 def zone_journals(state):
-    """The remove and fallback journals both record the surviving Btrfs device IDs."""
-    return [j for j in (state.get("pending_remove"), (state.get("pending_reclaim") or {}).get("fallback")) if j]
+    """The remove, fallback and reprotect journals all record the surviving Btrfs device IDs."""
+    return [j for j in (state.get("pending_remove"), (state.get("pending_reclaim") or {}).get("fallback"),
+                        state.get("pending_reprotect")) if j]
 
 
 def _matches_journal_roster(state, actual, devices):
@@ -54,19 +53,50 @@ def _mounted_members(state, recovered=None):
     complete = len(expected) == len(state["zones"]) == len(devices) and {path for _, path in devices} == expected
     if not devices or not (complete or (recovered is not None and _matches_journal_roster(state, actual, devices))):
         return None
-    ids = {str(devid) for devid, _ in devices}
-    info = BTRFS_SYSFS / fsid / "devinfo"
-    if len(ids) != len(devices) or {p.name for p in info.iterdir()} != ids:
+    if len({devid for devid, _ in devices}) != len(devices):
         return None
-    if any((info / devid / "missing").read_text().strip() != "0" for devid in ids):
+    try:
+        storage.verify_btrfs_kernel_roster(state["mountpoint"], fsid, devices)
+    except TranscendSysError:
         return None
     roster = {devid: (path, removal.array_uuid("--detail", path)) for devid, path in devices}
     return roster if len({uuid for path, uuid in roster.values()}) == len(devices) else None
 
 
-def _release_orphan(state, member, record, registered, *, expected_device=None, before_stop=None):
-    """Release a sole proven component of the obsolete array. The kernel refuses a busy stop."""
+def covering(state, entries):
+    """Kernel slice name -> (member, record) for retired slices whose holder may be released together. A slice that
+    two saved records claim is ambiguous and covers nothing, also when only one of them is among the entries."""
+    return {os.path.basename(os.path.realpath(member["part_path"])): (member, record) for member, record in entries
+            if not quarantine.contested(state, member)}
+
+
+def _other_slaves_retired(state, slaves, own, record, covered):
+    """Each other slave of the holder is a recorded retired slice of the same obsolete array: its saved PARTUUID
+    matches and it still carries that array's signature. One slave without such a record keeps the holder."""
+    others = slaves - {own}
+    if not others:
+        return True
+    if not covered or not others.issubset(covered):
+        return False
+    for name in sorted(others):
+        member, other = covered[name]
+        if other["md_uuid"] != record["md_uuid"]:
+            return False
+        quarantine._guid(state, member, other)
+        if removal._member_md(os.path.realpath(member["part_path"])) != record["md_uuid"]:
+            return False
+    return True
+
+
+def _release_orphan(state, member, record, registered, *, expected_device=None, before_stop=None, covered=None, returned=frozenset()):
+    """Release a proven component's inactive holder of the obsolete array. Besides this slice, the holder may hold other
+    retired slices of the same array that have a record (`covered`, see covering), and slices that the caller proved to
+    have come back with a drive that left the pool (`returned`). Any other slice keeps the holder; it is stopped
+    once. The kernel refuses a busy stop. A slice that two saved records claim is never ready for clearing, with or
+    without a holder."""
     path = os.path.realpath(member["part_path"])
+    if quarantine.contested(state, member):
+        return False
     holders = quarantine._holders(path)
     if not holders:
         return expected_device is None
@@ -77,9 +107,13 @@ def _release_orphan(state, member, record, registered, *, expected_device=None, 
     if expected_device is not None and dev != expected_device:
         return False
     disk = MD_SYSFS / name
-    if dev in registered or quarantine._holders(dev) or {p.name for p in (disk / "slaves").iterdir()} != {os.path.basename(path)}:
+    slaves = {p.name for p in (disk / "slaves").iterdir()}
+    own, back = os.path.basename(path), {os.path.basename(p) for p in returned}
+    if dev in registered or quarantine._holders(dev) or own not in slaves or not back.issubset(slaves):
         return False
-    if removal._member_md(path) != record["md_uuid"]:
+    if any(removal._member_md(p) != record["md_uuid"] for p in (path, *sorted(returned))):
+        return False
+    if not _other_slaves_retired(state, slaves - back, own, record, covered):
         return False
     # Only a parked incremental container can be released. An active or mounted array is never stopped.
     if (disk / "md" / "array_state").read_text().strip() != "inactive":
@@ -87,41 +121,53 @@ def _release_orphan(state, member, record, registered, *, expected_device=None, 
     quarantine._guid(state, member, record)
     if before_stop is not None:
         before_stop()
+    # The proofs took time, and before_stop can save the state: a slice that joined meanwhile has not been judged.
+    if not (disk / "slaves").is_dir() or {p.name for p in (disk / "slaves").iterdir()} != slaves:
+        return False
     if run_cmd(["mdadm", "--stop", dev], check=False).returncode:
         return False
-    return not quarantine._holders(path)
+    return not any(quarantine._holders(p) for p in (path, *sorted(returned)))
 
 
-def _clear_retired(state, did, part, record, roster):
-    disks = {path for path, uuid in roster.values()}
+def _retirable(state, did, part, record, roster):
+    """The record names this unenrolled slice of an array the mounted pool no longer uses, with consistent proof."""
     uuids = {uuid for path, uuid in roster.values()}
     if (record["md_uuid"] in uuids or record.get("part_num") != part["part_num"] or
             not record.get("parts", {}).get(did) or part.get("zone_idx") is not None or not part.get("reclaim_failed")):
-        return
+        return False
     if any(m["drive_id"] == did and m["part_num"] == part["part_num"] for z in state["zones"] for m in z["members"]):
-        return
+        return False
     proof = record.get("evacuated")
     if proof:
         if proof["fsid"] != state["btrfs_uuid"]:
-            return
+            return False
         reused = roster.get(proof["devid"])
         if reused:
             new_zone = next((z for z in state["zones"] if z["zone_idx"] == record["zone_idx"]), None)
             # A dropped zone's number can be reassigned to another enrolled MD in the same reprotect.
             if new_zone and (os.path.realpath(new_zone["md_path"]), proof.get("recovery_uuid")) != reused:
-                return
-    member = dict(part, drive_id=did)
+                return False
+    return True
+
+
+def _clear_retired(state, member, part, record, roster, covered):
+    disks = {path for path, uuid in roster.values()}
     quarantine._guid(state, member, record)
-    if _release_orphan(state, member, record, disks) and quarantine._clear(state, member, record):
+    if _release_orphan(state, member, record, disks, covered=covered) and quarantine._clear(state, member, record):
         del part["quarantine_cleanup"]
 
 
 def replay_retired(state):
     """Post-mount maintenance. Unpresentable evidence defers cleanup while the mounted pool remains available."""
-    if state.get("pending_reclaim") or state.get("pending_remove"):
+    if any(state.get(key) for key in ("pending_reclaim", "pending_remove", "pending_reprotect", "pending_relayout")):
         return
-    candidates = [(d["drive_id"], p, p["quarantine_cleanup"]) for d in state["drives"] for p in d["partitions"]
-                  if p.get("quarantine_cleanup") and not p["part_path"].endswith("#detached-" + d["drive_id"])]
+    try:
+        located = [(d["drive_id"], p, quarantine.current_path(state, d, p)) for d in state["drives"] for p in d["partitions"]
+                   if p.get("quarantine_cleanup")]
+    except (OSError, TranscendSysError):
+        return
+    candidates = [(dict(p, drive_id=did, part_path=path), p, p["quarantine_cleanup"]) for did, p, path in located
+                  if not path.endswith("#detached-" + did)]
     if not candidates:
         return
     try:
@@ -129,9 +175,13 @@ def replay_retired(state):
     except (OSError, TranscendSysError):
         return
     if roster:
-        for did, part, record in candidates:
+        # Only slices this replay may clear can share the release of one inactive holder.
+        ready = [(member, part, record) for member, part, record in candidates
+                 if _retirable(state, member["drive_id"], part, record, roster)]
+        covered = covering(state, [(member, record) for member, part, record in ready])
+        for member, part, record in ready:
             try:
-                _clear_retired(state, did, part, record, roster)
+                _clear_retired(state, member, part, record, roster, covered)
             except (OSError, TranscendSysError):
                 # An unavailable or conflicting identity leaves the record untouched for later inspection/retry.
                 continue

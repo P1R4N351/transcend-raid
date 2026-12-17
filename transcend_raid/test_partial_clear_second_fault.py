@@ -23,7 +23,10 @@ class InterruptedClearFaultTests(TestCase):
         f.members[:] = [{"drive_id": f"d{n}", "part_num": 5, "part_path": p} for n, p in enumerate(f.paths, 1)]
         f.pending.update(parts={m["drive_id"]: "gpt-" + m["drive_id"] for m in f.members}, drive_id="d1")
         f.zone.update(raid_devices=4, start_byte=4 << 20, span_bytes=64 << 20)
-        f.state["drives"] = [{"drive_id": m["drive_id"], "path": p[:-2], "partitions": [], "status": "online"}
+        # Each drive records its zone slice, as every saved state does; a repair records md's verdict on it.
+        f.state["drives"] = [{"drive_id": m["drive_id"], "path": p[:-2], "status": "online",
+                              "partitions": [{"part_num": 5, "part_path": p, "zone_idx": f.zone["zone_idx"],
+                                              "start_byte": 4 << 20, "span_bytes": 64 << 20}]}
                              for m, p in zip(f.members, f.paths)]
         f.state.update(redundancy="sdr", unprotected_tails=[])
         f.remaining["members"] = [{"drive_id": m["drive_id"], "part_path": m["part_path"][:-1] + "1", "part_num": 1}
@@ -110,18 +113,39 @@ class InterruptedClearFaultTests(TestCase):
     def reprotect(self):
         return ops.cmd_reprotect(pool=self.f.state["pool"], state_dir="/mock", loop_only=True)
 
+    def verdicts(self, state):
+        """A copy of state without md's recorded verdicts, and those verdicts by (drive, partition)."""
+        copy, found = deepcopy(state), {}
+        for drive in copy["drives"]:
+            for part in drive["partitions"]:
+                if "md_failure" in part:
+                    found[(drive["drive_id"], part["part_num"])] = part.pop("md_failure")
+        return copy, found
+
+    def assert_only_the_verdict_changed(self, before, saves_before):
+        """The repair records md's verdict on the kicked slice and saves it before the release that then refuses. Nothing
+        else in the state may change, and nothing else is saved."""
+        old, earlier = self.verdicts(before)
+        new, recorded = self.verdicts(self.f.state)
+        self.assertEqual(new, old)
+        added = set(recorded) - set(earlier)
+        self.assertLessEqual(added, {("d2", 5)})
+        for key in added:
+            self.assertEqual((recorded[key]["zone_idx"], recorded[key]["md_uuid"]), (4, self.f.pending["uuid"]))
+            self.assertIn(recorded[key]["reason"], ("md_faulty", "md_unheld"))
+        self.assertEqual(self.saved.call_count - saves_before, 1 if added else 0)
+
     def assert_untouched(self):
         f = self.f
-        before = deepcopy(f.state)
+        before, saves = deepcopy(f.state), self.saved.call_count
         with self.assertRaises(TranscendSysError):
             self.reprotect()
-        self.assertEqual(f.state, before)
+        self.assert_only_the_verdict_changed(before, saves)
         f.stop.assert_not_called()
         for call in f.commands.call_args_list:
             self.assertEqual(call.args[0], ["mdadm", "--examine", self.kicked])
         f.unlink.assert_not_called()
         self.degraded.assert_not_called()
-        self.saved.assert_not_called()
 
     def test_monitor_routes_attached_fault_to_evacuated_recovery(self):
         f = self.f
@@ -237,7 +261,7 @@ class InterruptedClearFaultTests(TestCase):
 
     def test_stop_must_release_the_array_before_generic_clearing_can_run(self):
         f = self.f
-        before = deepcopy(f.pending)
+        before, state = deepcopy(f.pending), deepcopy(f.state)
         f.stop.side_effect = lambda device: None
         with self.assertRaises(TranscendSysError):
             self.reprotect()
@@ -245,7 +269,8 @@ class InterruptedClearFaultTests(TestCase):
         self.assertEqual(f.pending, before)
         f.commands.assert_not_called()
         self.degraded.assert_not_called()
-        self.saved.assert_not_called()
+        self.assert_only_the_verdict_changed(state, 0)
+        self.assertEqual(self.verdicts(f.state)[1][("d2", 5)]["reason"], "md_faulty")
 
     def test_signed_unheld_component_must_retain_its_md_identity_and_be_unmounted(self):
         f = self.f
@@ -278,14 +303,21 @@ class InterruptedClearFaultTests(TestCase):
                 f.holders[self.kicked] = {"md199"}
             return self.evacuated_recovery(*args)
         self.degraded.side_effect = reclaim_after_release
+        labels = {f"{f.state['pool']}_{m['drive_id']}_p{m['part_num']}": m["part_path"] for m in f.members}
+        exists = resume.os.path.exists
+        f.replace(resume, "partlabel_path", labels.get)
+        f.replace(resume.os.path, "exists", lambda path: path in f.paths or exists(path))
         with patch.object(resume, "_clear_evacuated_members") as wipe, patch.object(resume, "create_md_zone") as create:
-            with self.assertRaises(TranscendSysError):
+            reason = "array was reclaimed before clearing" if reclaim == "canonical" else "holder conflicts with a live or registered array"
+            with self.assertRaisesRegex(TranscendSysError, reason):
                 self.reprotect()
             wipe.assert_not_called()
             create.assert_not_called()
         f.stop.assert_called_once_with(f.device)
         f.commands.assert_not_called()
-        self.saved.assert_not_called()
+        # The one save is md's verdict on the kicked slice, made before the release stopped the leftover.
+        self.assertEqual(self.saved.call_count, 1)
+        self.assertEqual(self.verdicts(self.saved.call_args.args[2])[1][("d2", 5)]["reason"], "md_faulty")
 
     def test_broken_raid5_with_a_held_fault_reaches_evacuated_recovery(self):
         self.f.array_state.write_text("broken")
@@ -293,6 +325,37 @@ class InterruptedClearFaultTests(TestCase):
         self.assertEqual(result["action"], "auto_reprotected", result)
         self.degraded.assert_called_once()
         self.f.stop.assert_called_once_with(self.f.device)
+
+    def test_the_kicked_slice_is_recorded_before_recovery_and_quarantined_once_the_zone_omits_it(self):
+        """md's verdict is saved before release stops the leftover; the recovery's own survivor selection leaves
+        the slice out; and the recovery's own last save quarantines it (replace runs this recovery too, without
+        reprotect's last step)."""
+        f = self.f
+        f.array_state.write_text("broken")
+        snapshots = []
+        self.saved.side_effect = lambda _dir, _pool, state: snapshots.append(deepcopy(state))
+        stop = f.stop.side_effect
+
+        def stop_after_the_verdict_is_saved(device):
+            self.assertEqual(self.verdicts(snapshots[-1])[1][("d2", 5)]["reason"], "md_faulty")
+            return stop(device)
+        f.stop.side_effect = stop_after_the_verdict_is_saved
+        labels = {f"{f.state['pool']}_{m['drive_id']}_p{m['part_num']}": m["part_path"] for m in f.members}
+        f.replace(resume, "partlabel_path", labels.get)
+        exists = resume.os.path.exists
+        f.replace(resume.os.path, "exists", lambda path: path in f.paths or exists(path))
+
+        def recover(state, zone, pending, drive_present_fn, active_members, *_rest):
+            survivors = resume._surviving_zone_members(state, zone, drive_present_fn, active_members)
+            self.assertEqual([m["drive_id"] for m in survivors], ["d1", "d3", "d4"])
+            return dict(zone, members=survivors, raid_devices=len(survivors))
+        self.degraded.side_effect = recover
+        self.assertEqual(self.reprotect()["state"], "PROTECTED")
+        f.stop.assert_called_once_with(f.device)
+        recovered = next(s for s in snapshots if not s.get("pending_remove"))
+        part = next(d for d in recovered["drives"] if d["drive_id"] == "d2")["partitions"][0]
+        self.assertEqual((part.get("reclaim_failed"), part["zone_idx"], part["md_failure"]["reason"]),
+                         (True, None, "md_faulty"))
 
     def test_broken_raid5_with_a_proven_unheld_fault_reaches_evacuated_recovery(self):
         self.unhold_signed_member()

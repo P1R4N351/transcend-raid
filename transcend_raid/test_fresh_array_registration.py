@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import transcend_ops as ops
 import transcend_ops_ext as ext
+import transcend_rebind as rebind
 import transcend_remove_resume as removal
 
 MIB = 1024 * 1024
@@ -47,7 +48,7 @@ class FreshArrayRegistrationTests(TestCase):
         created.assert_called_once()
 
     def test_widen_evacuated_zone(self):
-        self.stub(ops, "btrfs_usage", {"used_bytes": 0, "device_size_bytes": 1024 * MIB})
+        self.stub(ops, "btrfs_usage", {"used_bytes": 0, "device_size_bytes": 1024 * MIB, "free_est_bytes": 1024 * MIB})
         self.stub(ops, "btrfs_device_count", 2)
         self.stub(ops, "evacuate_btrfs_device")
         self.stub(ops, "stop_md_zone")
@@ -63,15 +64,22 @@ class FreshArrayRegistrationTests(TestCase):
         self.stub(ops, "verify_add_zones_healthy")
         self.stub(ops, "_plan_tail_unlocks", ([dict(self.zone, member_ids=["d0", "d1"])], []))
         self.stub(ops, "write_gpt_partitions", ["/dev/second1"])
-        self.stub(ops, "_ensure_tail_partition", ("/dev/member0", 1))
-        self.witness(ops, lambda: ops.cmd_add(pool="trtest", device="/dev/second", state_dir="/tmp",
+
+        def tail(drive, start, span, pool, **_plan):
+            drive["partitions"].append({"part_num": 1, "part_path": "/dev/member0", "start_byte": start, "span_bytes": span})
+            return "/dev/member0", 1
+        self.stack.enter_context(patch.object(ops, "_ensure_tail_partition", side_effect=tail))
+        self.stub(rebind, "_partition_inventory", [])
+        self.stub(ops, "save_state")
+        # The add's zone opening runs through the shared zone steps of transcend_ops_ext.
+        self.witness(ext, lambda: ops.cmd_add(pool="trtest", device="/dev/second", state_dir="/tmp",
                      loop_only=False, force_wipe=False))
 
     def test_replacement_unlocks_zone(self):
-        self.witness(ext, lambda: ext._create_unlocked_zones(pool="trtest", state=self.state, new_id="d1",
-                     unlock_zones=[dict(self.zone, member_ids=["d0", "d1"])], offset_base=0,
-                     parts=["/dev/second1"], part_recs=[{}], drive_by_id={"d0": self.state["drives"][0]},
-                     ensure_tail_partition_fn=lambda *args: ("/dev/member0", 1)))
+        # A replace opens a zone through the same array step as an add.
+        progress = {"phase": "partitioned", "md_uuid": "00000000:00000000:00000000:00000001"}
+        self.witness(ext, lambda: ext._open_array(self.state, dict(self.zone), progress, lambda: None, False,
+                                                  lambda *args, **kwargs: set()))
 
     def test_redundancy_change_promotes_upper_band(self):
         self.state["drives"].append({"drive_id": "d1", "partitions": []})
@@ -82,7 +90,10 @@ class FreshArrayRegistrationTests(TestCase):
 
     def test_rebuild_journaled_evacuated_zone(self):
         self.stub(removal, "_stop_evacuated_array")
+        self.stub(removal, "_evacuated_components")
         self.stub(removal, "_clear_evacuated_members")
+        self.stub(removal, "_membership", False)
+        self.stub(removal.recovery, "verify_device")
         self.stub(removal, "_surviving_zone_members", self.zone["members"])
         self.stub(removal, "wait_md_idle")
         self.witness(removal, lambda: removal._reconcile_evacuated_zone(self.state, self.zone, {"uuid": "old"},

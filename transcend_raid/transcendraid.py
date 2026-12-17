@@ -15,6 +15,7 @@ from transcend_ops import (
     cmd_init,
     cmd_monitor,
     cmd_plan,
+    cmd_relayout,
     cmd_remove,
     cmd_replace,
     cmd_reprotect,
@@ -22,6 +23,7 @@ from transcend_ops import (
     cmd_set_redundancy,
     cmd_status,
 )
+from transcend_late_drives import wait_seconds
 from transcend_sys import TranscendSysError, operation_timeout_seconds
 
 BYTES_PER_GIB = 1024 ** 3
@@ -93,6 +95,15 @@ def _print_status(data: dict[str, Any]) -> None:
         f"Free(est): {_fmt_gib(data['free_est_bytes'])} | "
         f"Unprotected Tail: {_fmt_gib(data['unprotected_tail_bytes'])}"
     )
+    if data.get("removal_status"):
+        print(f"  {data['removal_status']}")
+    if data.get("replace_status"):
+        print(f"  {data['replace_status']}")
+    if data.get("relayout_status"):
+        print(f"  {data['relayout_status']}")
+    if data.get("scrub_due"):
+        print(f"  run scrub: zones {', '.join(str(idx) for idx in data['scrub_due'])} were being written to when the power failed "
+              "while they lacked a drive")
     for d in data["drives"]:
         print(f"  drive {d['drive_id']} {d['path']} size={_fmt_gib(d['size_bytes'])} {d['status']}")
     for z in data["zones"]:
@@ -148,12 +159,14 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--force-wipe", action="store_true")
     sp_init.add_argument("--devices", nargs="+", required=True)
 
-    for name in ("status", "reprotect", "assemble", "scrub", "monitor"):
+    for name in ("status", "reprotect", "relayout", "assemble", "scrub", "monitor"):
         sp = sub.add_parser(name, help=f"Run {name} on pool")
         sp.add_argument("--pool", required=True)
         if name == "assemble":
             sp.add_argument("--mountpoint", required=True)
-        if name == "reprotect":
+            sp.add_argument("--without-missing", action="store_true", help="After a power failure, also start zones whose missing "
+                            "drive was in service then; blocks that were being written may be damaged")
+        if name in ("reprotect", "relayout"):
             sp.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
 
     _add_drive_subparsers(sub)
@@ -176,12 +189,15 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return cmd_status(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)
     if args.cmd == "reprotect":
         return cmd_reprotect(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
+    if args.cmd == "relayout":
+        return cmd_relayout(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
     if args.cmd == "add":
         return cmd_add(pool=args.pool, device=args.device, state_dir=args.state_dir, loop_only=args.loop_only, force_wipe=args.force_wipe)
     if args.cmd == "remove":
         return cmd_remove(pool=args.pool, target=args.device, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
     if args.cmd == "assemble":
-        return cmd_assemble(pool=args.pool, mountpoint=args.mountpoint, state_dir=args.state_dir, loop_only=args.loop_only)
+        return cmd_assemble(pool=args.pool, mountpoint=args.mountpoint, state_dir=args.state_dir, loop_only=args.loop_only,
+                            without_missing=args.without_missing, disk_wait=0 if args.without_missing else wait_seconds())
     if args.cmd == "scrub":
         return cmd_scrub(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)
     if args.cmd == "monitor":
@@ -209,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_plan(res)
     else:
         _print_status(res)
-        for warning in res.get("alias_warnings", []):
+        for warning in [*res.get("power_cut_warnings", []), *res.get("alias_warnings", [])]:
             print(warning, file=sys.stderr)
     if args.cmd == "monitor" and res["action"] == "alert_only":
         if not args.json and res.get("auto_reprotect_error"):

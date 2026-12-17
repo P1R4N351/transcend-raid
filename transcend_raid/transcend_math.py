@@ -19,6 +19,19 @@ TARGET_MAX_ZONES = 32
 DEFAULT_REBUILD_MARGIN = 0.92
 MAX_DRIVES = 64
 MAX_ZONES = 256
+# The GPT that write_gpt_partitions creates holds this many partitions, so no drive can hold more zone and tail slices.
+MAX_PARTITIONS = 128
+# A fresh plan puts at most this many slices on a drive. The rest are left for zones that later changes open.
+PLAN_PARTITION_BUDGET = 96
+GRID_BYTES = 10 ** 12
+GRID_SLIVER_BYTES = GRID_BYTES // 100
+# Standard capacities that are not whole decimal terabytes: enterprise SSDs (doubling from 0.48 TB and from 0.4 TB)
+# and 0.25/0.5 TB drives. Zone boundaries fall where these drives end too.
+LADDER_BYTES = tuple(sorted({480 * 10 ** 9 << n for n in range(9)} | {400 * 10 ** 9 << n for n in range(9)}
+                            | {250 * 10 ** 9, 500 * 10 ** 9}))
+GRID_MAX_CUTS = 64
+# Grid cuts allowed per tier, tried in this order until a fresh plan fits its budget. 0 leaves no grid cut.
+GRID_THINNING = (GRID_MAX_CUTS, 48, 32, 24, 16, 12, 8, 6, 4, 3, 2, 1, 0)
 
 
 @dataclass(frozen=True)
@@ -192,6 +205,77 @@ def ideal_plain_md_usable(sizes: list[int], redundancy: str) -> int:
     raise ValueError(f"unsupported redundancy mode: {redundancy}")
 
 
+def grid_cut_points(lo: int, hi: int) -> list[int]:
+    """Offsets in (lo, hi) where a drive of a standard capacity ends, after its GPT tail: every whole number of decimal
+    terabytes, and each of LADDER_BYTES.
+
+    A zone boundary there lets a later drive of that size join every zone below its end, so an add reaches the layout a
+    fresh plan would choose. A point within GRID_SLIVER_BYTES of lo or hi is skipped: the edge is already a boundary.
+    """
+    assert 0 <= lo <= hi, "grid range must be ordered"
+    points: list[int] = []
+    k = max(1, lo // GRID_BYTES)
+    for _ in range(MAX_ZONES):
+        point = align_down(k * GRID_BYTES - GPT_TAIL_BYTES)
+        if point >= hi - GRID_SLIVER_BYTES:
+            break
+        if point > lo + GRID_SLIVER_BYTES:
+            points.append(point)
+        k += 1
+    ladder = (align_down(cap - GPT_TAIL_BYTES) for cap in LADDER_BYTES)
+    points = sorted(set(points) | {p for p in ladder if lo + GRID_SLIVER_BYTES < p < hi - GRID_SLIVER_BYTES})
+    assert all(lo < p < hi for p in points), "grid points must lie inside the range"
+    return points
+
+
+def _widest_piece(width: int, count: int) -> int:
+    """Width of the last, widest piece when `width` is cut into `count` aligned pieces."""
+    assert width > 0 and count >= 1, "positive width and count"
+    widest = width - align_down(width // count) * (count - 1)
+    assert widest >= width // count, "the last piece takes the remainder"
+    return widest
+
+
+def split_span(start: int, span: int, min_zone_bytes: int, target: int, *, grid: bool = True,
+               max_cuts: int = GRID_MAX_CUTS, max_pieces: int | None = None) -> list[tuple[int, int]]:
+    """Tile [start, start + span) with sub-zones: cut at grid points (thinned past max_cuts), skipping any closer
+    than min_zone_bytes to the previous cut or to the end, then split cells into equal pieces, one more at a time for
+    the cell whose piece is widest, until there are at least `target` pieces and none is wider than an even split into
+    `target` would leave, so evacuation headroom never shrinks. No piece is narrower than min_zone_bytes unless span is.
+    With max_pieces there are never more pieces than that, even where it leaves a piece wider than the even split."""
+    assert span > 0 and min_zone_bytes > 0 and target >= 1, "positive span, minimum zone and target"
+    assert max_cuts >= 0 and (max_pieces is None or max_pieces >= 1), "a cut limit of zero or more, a piece limit of one or more"
+    if max_pieces is not None:
+        target, max_cuts = min(target, max_pieces), min(max_cuts, max_pieces - 1)
+    points = grid_cut_points(start, start + span) if grid and max_cuts > 0 else []
+    points = [p for p in points if p - start >= min_zone_bytes and start + span - p >= min_zone_bytes]
+    every = -(-len(points) // max_cuts) if len(points) > max_cuts else 1
+    cuts = [start]
+    for point in points[every - 1::every]:
+        if point - cuts[-1] >= min_zone_bytes:
+            cuts.append(point)
+    cuts.append(start + span)
+    cells = [(a, b - a) for a, b in zip(cuts, cuts[1:])]
+    even = _widest_piece(span, target)
+    counts = [1] * len(cells)
+    for _ in range(2 * TARGET_MAX_ZONES):
+        widest = max(range(len(cells)), key=lambda i: _widest_piece(cells[i][1], counts[i]))
+        if sum(counts) >= target and _widest_piece(cells[widest][1], counts[widest]) <= even:
+            break
+        if max_pieces is not None and sum(counts) >= max_pieces:
+            break
+        if align_down(cells[widest][1] // (counts[widest] + 1)) < min_zone_bytes:
+            break
+        counts[widest] += 1
+    pieces: list[tuple[int, int]] = []
+    for (cell_start, width), count in zip(cells, counts):
+        sub = align_down(width // count)
+        for idx in range(count):
+            pieces.append((cell_start + sub * idx, width - sub * (count - 1) if idx == count - 1 else sub))
+    assert sum(width for _, width in pieces) == span, "sub-zones must tile the span"
+    return pieces
+
+
 def _build_raw_tiers(
     sorted_drives: list[tuple[DriveSpec, int]],
     min_drives: int,
@@ -226,32 +310,40 @@ def _split_tier_count(span: int, total_span: int, min_zone_bytes: int) -> int:
     return int(count)
 
 
-def _subdivide_tiers(
+def _subdivide_with(
     tiers: list[tuple[int, int, tuple[str, ...]]],
     min_zone_bytes: int,
+    max_cuts: int,
 ) -> list[tuple[int, int, tuple[str, ...]]]:
-    """Subdivide large tiers into aligned sub-zones for rolling evacuation."""
-    if not tiers:
-        return []
+    """Subdivide every tier into aligned sub-zones, with at most max_cuts grid cuts in a tier."""
+    assert tiers and max_cuts >= 0, "tiers to subdivide and a cut limit of zero or more"
     total_span = sum(step for _, step, _ in tiers)
     out: list[tuple[int, int, tuple[str, ...]]] = []
     for start, step, members in tiers:
         splits = _split_tier_count(step, total_span, min_zone_bytes)
-        if len(out) + splits > MAX_ZONES:
-            splits = max(1, MAX_ZONES - len(out))
-        if splits <= 1:
-            out.append((start, step, members))
-            continue
-        sub_span = align_down(step // splits)
-        if sub_span < min_zone_bytes:
-            out.append((start, step, members))
-            continue
-        cursor = start
-        for idx in range(splits):
-            chunk = (start + step - cursor) if idx == splits - 1 else sub_span
-            if chunk > 0:
-                out.append((cursor, chunk, members))
-                cursor += chunk
+        room = max(1, MAX_ZONES - len(out))
+        pieces = split_span(start, step, min_zone_bytes, min(splits, room), max_cuts=max_cuts)
+        if len(pieces) > room:
+            pieces = split_span(start, step, min_zone_bytes, min(splits, room), grid=False)
+        out.extend((piece_start, piece_span, members) for piece_start, piece_span in pieces)
+    return out
+
+
+def _subdivide_tiers(
+    tiers: list[tuple[int, int, tuple[str, ...]]],
+    min_zone_bytes: int,
+    budget: int,
+) -> list[tuple[int, int, tuple[str, ...]]]:
+    """Subdivide large tiers into aligned sub-zones for rolling evacuation, with the finest grid that leaves at most
+    `budget` zones. Every zone of a fresh plan holds the largest drive, so the zone count is that drive's slice count."""
+    if not tiers:
+        return []
+    assert budget >= 1, "room for at least one zone"
+    out: list[tuple[int, int, tuple[str, ...]]] = []
+    for max_cuts in GRID_THINNING:
+        out = _subdivide_with(tiers, min_zone_bytes, max_cuts)
+        if len(out) <= budget:
+            break
     return out
 
 
@@ -312,7 +404,8 @@ def _plan_core(
         key=lambda item: (item[1], item[0].drive_id),
     )
     raw_tiers, tails = _build_raw_tiers(with_spans, min_drives)
-    sub_tiers = _subdivide_tiers(raw_tiers, min_zone_bytes)
+    tail_slices = max((sum(1 for t in tails if t.drive_id == d.drive_id) for d in drives), default=0)
+    sub_tiers = _subdivide_tiers(raw_tiers, min_zone_bytes, PLAN_PARTITION_BUDGET - tail_slices)
     zones = _build_zones(sub_tiers, redundancy)
     sizes = [usable_span(d.size_bytes) for d in drives]
     return PoolPlan(

@@ -1,11 +1,15 @@
 """Regression tests for guarded pending_remove reconciliation on drive failure (X1/X2/X3)."""
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import transcend_ops as ops
+import transcend_rebuild_alias as rebuild_alias
 import transcend_remove_resume as resume
+import transcend_zone_rebuild as rezone
 from transcend_sys import TranscendSysError
 
 MIB = 1024 ** 2
@@ -65,6 +69,10 @@ class PendingFixture(ExitStack):
         self._install_mocks()
 
     def _install_mocks(self) -> None:
+        self.state_dir = self.enter_context(TemporaryDirectory())
+        md_map = Path(self.state_dir) / "map"
+        md_map.touch()
+        self.enter_context(patch.object(rebuild_alias, "MDADM_MAP", md_map))
         self.enter_context(patch.object(ops, "pool_lock", return_value=nullcontext()))
         self.enter_context(patch.object(ops, "refresh_device_paths"))
         self.enter_context(patch.object(ops, "load_state", side_effect=lambda *_: self.state))
@@ -76,10 +84,16 @@ class PendingFixture(ExitStack):
         self.enter_context(patch.object(ops, "_check_shrink_headroom"))
         self.enter_context(patch.object(ops, "_apply_reprotect_zones"))
         self.enter_context(patch.object(ops, "cmd_status", side_effect=lambda **kw: {"state": "PROTECTED", "pending_remove": self.state.get("pending_remove"), "drives": self.state["drives"]}))
+        self.enter_context(patch.object(resume.recovery, "_read_mounts", return_value=set()))
+        self.enter_context(patch.object(resume.recovery.quarantine, "_holders", return_value=set()))
+        self.enter_context(patch.object(resume.recovery.quarantine, "_sync_slots",
+                                        side_effect=lambda real, paths, width: set(range(len(paths)))))
         self.enter_context(patch.object(resume, "read_md_state", side_effect=self._md_state))
         self.enter_context(patch.object(resume, "_mounted_fsid", return_value="fsid-1"))
         self.enter_context(patch.object(resume, "btrfs_device_list", side_effect=lambda *a, **k: list(self.registered.items())))
         self.enter_context(patch.object(resume, "partlabel_path", side_effect=self._lbl_path))
+        # Presence asks the drive's labels too when its node is gone; they lead where resume's do.
+        self.enter_context(patch.object(rezone, "partlabel_path", side_effect=self._lbl_path))
         self.enter_context(patch.object(resume.os.path, "exists", side_effect=lambda p: p in self.sigs or p.endswith("_z1")))
         self.enter_context(patch.object(resume, "_partition_id", side_effect=lambda p, m: self.part_uuids[m["drive_id"]]))
         self.enter_context(patch.object(resume, "_member_md", side_effect=lambda p: self.sigs.get(p)))
@@ -110,7 +124,7 @@ class PendingFixture(ExitStack):
         if not self.live_z1_present:
             return {"present": False, "real_dev": path, "degraded": 0, "sync_action": "missing"}
         deg = 1 if (self.dead and self.live_z1_uuid == "old-md") else 0
-        lvl = "raid1" if len(self.sigs) == 2 else "raid5"
+        lvl = "raid5" if self.live_z1_uuid == "old-md" or len(self.sigs) != 2 else "raid1"
         return {"present": True, "real_dev": "/dev/md126", "degraded": deg, "sync_action": "idle", "level": lvl, "raid_disks": len(self.sigs) + deg}
 
     def _stop_z1(self, path: str) -> None:
@@ -169,7 +183,13 @@ class PendingRemoveDriveFailureTests(unittest.TestCase):
             seen_states: list[tuple[bool, list[str]]] = []
             def _fake_apply(**kw):
                 seen_states.append(("pending_remove" not in kw["state"], [m["drive_id"] for m in fx.state["zones"][1]["members"]]))
+                # Stands in for the zone steps: the new drive takes d1's places.
+                for zone in kw["state"]["zones"]:
+                    for member in zone["members"]:
+                        if member["drive_id"] == "d1":
+                            member["drive_id"] = kw["journal"]["new_id"]
             with (
+                patch("transcend_rebind._partition_inventory", return_value=[]),
                 patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop9", 384 * MIB, "")),
                 patch("transcend_ops_ext.write_gpt_partitions", side_effect=lambda d, s, **k: [f"{d}p{i}" for i in range(1, len(s) + 1)]),
                 patch("transcend_ops_ext._apply_replace_zones", side_effect=_fake_apply),
@@ -195,6 +215,7 @@ class PendingRemoveDriveFailureTests(unittest.TestCase):
 
     def test_monitor_attempts_reprotect_when_pending_zone_missing_during_x3(self) -> None:
         st = {"pool": "trtestx3", "mounted": True, "degraded_zones": 1, "missing_zones": 1,
+              "zones": [{"zone_idx": 1, "sync_action": "missing"}],
               "pending_remove": {"drive_id": "d1", "zone_idx": 1}}
         with patch.object(ops, "cmd_status", return_value=dict(st)),              patch.object(ops, "cmd_reprotect", return_value={"pool": "trtestx3", "degraded_zones": 0, "missing_zones": 0}) as rep:
             res = ops.cmd_monitor(pool="trtestx3", state_dir="/tmp", loop_only=True)
