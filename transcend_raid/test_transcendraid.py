@@ -25,7 +25,9 @@ from transcend_math import (  # noqa: E402
     usable_span,
 )
 from transcend_ops_ext import _find_drive_record, _replace_zone_slot, band_slices, cmd_replace_impl  # noqa: E402
-from transcend_sys import TranscendSysError, validate_pool_name, validate_target_device  # noqa: E402
+from transcend_sys import (  # noqa: E402
+    PROTECTED_DEV_RE, TranscendSysError, validate_pool_name, validate_target_device,
+)
 from transcend_ops import (
     _collect_drive_views,
     _ensure_tail_partition,
@@ -151,9 +153,11 @@ class TranscendSafetyTests(unittest.TestCase):
             validate_pool_name("caan_prod", True)
         fake_stat = mock.MagicMock(st_mode=stat.S_IFBLK | 0o600)
         with mock.patch("os.path.exists", return_value=True), mock.patch("os.stat", return_value=fake_stat):
-            for bad in ("/dev/nvme0n1", "/dev/md0", "/dev/zd0", "/dev/vda"):
+            for bad in ("/dev/md0", "/dev/md127", "/dev/zd0", "/dev/zd16p1", "/dev/dm-3"):
                 with self.assertRaisesRegex(TranscendSysError, "refusing protected system device"):
                     validate_target_device(bad, loop_only=False)
+            for disk in ("/dev/nvme0n1", "/dev/vda", "/dev/sdb", "/dev/xvdc"):
+                self.assertIsNone(PROTECTED_DEV_RE.match(disk), disk)
             with self.assertRaisesRegex(TranscendSysError, "--loop-only refuses non-loop device"):
                 validate_target_device("/dev/sda", loop_only=True)
 

@@ -2,8 +2,9 @@
 """Low-level Linux storage and safety-gate helpers for TranscendRAID.
 
 All write/destructive operations enforce explicit device validation:
-- Never touch protected system/production disks (/dev/sd*, /dev/nvme*, /dev/zd*,
-  /dev/vd*, /dev/md0, /dev/dm-* when mounted or holding non-pool signatures).
+- Never touch zvols (/dev/zd*), md arrays (/dev/md*) or device-mapper nodes
+  (/dev/dm-*), nor any disk that is mounted, holds a filesystem or RAID
+  signature (unless --force-wipe), or is held open exclusively elsewhere.
 - In --loop-only test mode, accept ONLY /dev/loop[0-9]+ backed by files under
   /var/tmp/transcend- or /tmp/transcend-, and pool names prefixed with trtest.
 """
@@ -19,7 +20,7 @@ import time
 from typing import Any
 
 PROTECTED_DEV_RE = re.compile(
-    r"^/dev/(nvme\d+n\d+|zd\d+|vd[a-z]+|md0|dm-\d+)(p?\d+)?$"
+    r"^/dev/(zd\d+|md\d+|dm-\d+)(p?\d+)?$"
 )
 LOOP_DEV_RE = re.compile(r"^/dev/loop\d+$")
 POOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
@@ -171,9 +172,6 @@ def validate_target_device(
     info = _probe_lsblk(real)
     if str(info.get("type") or "") not in ("disk", "loop"):
         raise TranscendSysError(f"device must be whole disk or loop, got {info.get('type')!r}: {real}")
-    model = str(info.get("model") or "")
-    if "HUS724040ALA640" in model:
-        raise TranscendSysError(f"refusing caan-array member model {model!r} at {real}")
     _check_target_tree(info, _read_mounts(), allow_wipe_signatures)
     # The kernel can see claimants absent from this mount namespace or lsblk snapshot.
     try:
