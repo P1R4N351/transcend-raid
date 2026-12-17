@@ -1,0 +1,9 @@
+[Unit]
+Description=TranscendRAID health monitor and zero-spare auto-reprotect (%i)
+After=local-fs.target mdmonitor.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/transcend-raid/transcendraid.py --json monitor --pool %i
+# A monitor may perform several sequential operations, each with its own deadline.
+TimeoutStartSec=infinity

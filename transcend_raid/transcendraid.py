@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""TranscendRAID CLI — BeyondRAID-style mixed-drive parity pooling on mdadm + btrfs."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from transcend_math import DEFAULT_MIN_ZONE_BYTES, DEFAULT_REBUILD_MARGIN
+from transcend_ops import (
+    DEFAULT_STATE_DIR,
+    cmd_add,
+    cmd_assemble,
+    cmd_init,
+    cmd_monitor,
+    cmd_plan,
+    cmd_remove,
+    cmd_replace,
+    cmd_reprotect,
+    cmd_scrub,
+    cmd_set_redundancy,
+    cmd_status,
+)
+from transcend_sys import TranscendSysError, operation_timeout_seconds
+
+BYTES_PER_GIB = 1024 ** 3
+BYTES_PER_MIB = 1024 ** 2
+
+SIZE_UNITS: tuple[tuple[str, int], ...] = (
+    ("TIB", 1024 ** 4), ("TB", 1024 ** 4), ("T", 1024 ** 4),
+    ("GIB", 1024 ** 3), ("GB", 1024 ** 3), ("G", 1024 ** 3),
+    ("MIB", 1024 ** 2), ("MB", 1024 ** 2), ("M", 1024 ** 2),
+    ("KIB", 1024), ("KB", 1024), ("K", 1024),
+    ("B", 1),
+)
+
+
+def _parse_size_token(token: str) -> int:
+    """Parse human capacity token (e.g. 4T, 4TB, 500G, 192MiB) into positive integer bytes."""
+    assert isinstance(token, str), "size token must be a string"
+    s = token.strip().upper()
+    assert s, "size token cannot be empty"
+    val = 0
+    matched = False
+    for suffix, mult in SIZE_UNITS:
+        if s.endswith(suffix):
+            val = int(float(s[: -len(suffix)]) * mult)
+            matched = True
+            break
+    if not matched:
+        val = int(s)
+    if val <= 0:
+        raise ValueError(f"drive size must be positive (got {token!r})")
+    return val
+
+
+def _fmt_gib(val: int) -> str:
+    """Format byte count concisely in GiB or MiB."""
+    return f"{val / BYTES_PER_GIB:.2f} GiB" if val >= BYTES_PER_GIB else f"{val / BYTES_PER_MIB:.1f} MiB"
+
+
+def _print_plan(data: dict[str, Any]) -> None:
+    """Render offline TranscendRAID layout comparison."""
+    assert "zones" in data, "plan output missing zones"
+    print(f"TranscendRAID plan ({data['redundancy'].upper()}, min_drives={data['min_drives']})")
+    print(
+        f"  Raw: {_fmt_gib(data['raw_bytes'])} | "
+        f"Protected Usable: {_fmt_gib(data['protected_usable_bytes'])} | "
+        f"Unprotected Tail: {_fmt_gib(data['unprotected_tail_bytes'])}"
+    )
+    print(
+        f"  Comparison: plain-mdadm={_fmt_gib(data['plain_md_usable_bytes'])} | "
+        f"btrfs-raid1={_fmt_gib(data['btrfs_raid1_usable_bytes'])} | "
+        f"TranscendRAID={_fmt_gib(data['protected_usable_bytes'])}"
+    )
+    for z in data["zones"]:
+        print(
+            f"  z{z['zone_idx']:02d}: {z['raid_level']}x{z['raid_devices']} "
+            f"span={_fmt_gib(z['span_bytes'])} usable={_fmt_gib(z['usable_bytes'])} "
+            f"members={','.join(z['member_ids'])}"
+        )
+
+
+def _print_status(data: dict[str, Any]) -> None:
+    """Render live TranscendRAID pool status."""
+    assert "drives" in data and "zones" in data, "status output missing drives/zones"
+    print(f"TranscendRAID {data['pool']} ({data['mountpoint']}) — {data['state']} ({data['redundancy'].upper()})")
+    print(
+        f"  Raw: {_fmt_gib(data['raw_bytes'])} | "
+        f"Protected Usable: {_fmt_gib(data['protected_usable_bytes'])} | "
+        f"Used: {_fmt_gib(data['used_bytes'])} | "
+        f"Free(est): {_fmt_gib(data['free_est_bytes'])} | "
+        f"Unprotected Tail: {_fmt_gib(data['unprotected_tail_bytes'])}"
+    )
+    for d in data["drives"]:
+        print(f"  drive {d['drive_id']} {d['path']} size={_fmt_gib(d['size_bytes'])} {d['status']}")
+    for z in data["zones"]:
+        print(
+            f"  zone z{z['zone_idx']:02d} {z['md_path']} ({z['real_dev']}) "
+            f"{z['raid_level']}x{z['raid_devices']} degraded={z['degraded']} sync={z['sync_action']}"
+        )
+
+
+def _add_drive_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register drive mutation subcommands (add, remove, replace, set-redundancy)."""
+    assert sub is not None, "subparsers required"
+    sp_add = sub.add_parser("add", help="Add a mixed-size drive online")
+    sp_add.add_argument("--pool", required=True)
+    sp_add.add_argument("--device", required=True)
+    sp_add.add_argument("--force-wipe", action="store_true")
+
+    sp_rem = sub.add_parser("remove", help="Cleanly evacuate and remove a drive from the pool")
+    sp_rem.add_argument("--pool", required=True)
+    sp_rem.add_argument("--device", required=True, help="Target drive_id (e.g. d0) or device path")
+    sp_rem.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
+
+    sp_rep = sub.add_parser("replace", help="Replace an online or failed drive in-place")
+    sp_rep.add_argument("--pool", required=True)
+    sp_rep.add_argument("--old", required=True, help="Old drive_id (e.g. d0) or device path")
+    sp_rep.add_argument("--new", required=True, help="Replacement device path")
+    sp_rep.add_argument("--force-wipe", action="store_true")
+
+    sp_sr = sub.add_parser("set-redundancy", help="Convert pool online between SDR and DDR")
+    sp_sr.add_argument("--pool", required=True)
+    sp_sr.add_argument("--redundancy", choices=["sdr", "ddr"], required=True)
+    sp_sr.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build TranscendRAID CLI argument parser."""
+    p = argparse.ArgumentParser(prog="transcendraid", description="BeyondRAID-style Linux mdadm+btrfs pool manager")
+    p.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="Pool metadata state directory")
+    p.add_argument("--loop-only", action="store_true", help="Restrict mutations to loopback test pools (trtest*)")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_plan = sub.add_parser("plan", help="Simulate mixed-drive zone layout")
+    sp_plan.add_argument("--redundancy", choices=["sdr", "ddr"], default="sdr")
+    sp_plan.add_argument("--sizes", required=True, help="Comma-separated sizes, e.g. 2T,4T,4T,8T")
+    sp_plan.add_argument("--min-zone-mib", type=int, default=DEFAULT_MIN_ZONE_BYTES // BYTES_PER_MIB)
+
+    sp_init = sub.add_parser("init", help="Initialize new TranscendRAID pool")
+    sp_init.add_argument("--pool", required=True)
+    sp_init.add_argument("--mountpoint", required=True)
+    sp_init.add_argument("--redundancy", choices=["sdr", "ddr"], default="sdr")
+    sp_init.add_argument("--min-zone-mib", type=int, default=DEFAULT_MIN_ZONE_BYTES // BYTES_PER_MIB)
+    sp_init.add_argument("--force-wipe", action="store_true")
+    sp_init.add_argument("--devices", nargs="+", required=True)
+
+    for name in ("status", "reprotect", "assemble", "scrub", "monitor"):
+        sp = sub.add_parser(name, help=f"Run {name} on pool")
+        sp.add_argument("--pool", required=True)
+        if name == "assemble":
+            sp.add_argument("--mountpoint", required=True)
+        if name == "reprotect":
+            sp.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
+
+    _add_drive_subparsers(sub)
+    return p
+
+
+def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute requested CLI subcommand."""
+    assert getattr(args, "cmd", None), "subcommand missing"
+    if args.cmd == "plan":
+        sizes = [_parse_size_token(tok) for tok in args.sizes.split(",") if tok.strip()]
+        return cmd_plan(sizes, args.redundancy, args.min_zone_mib * BYTES_PER_MIB)
+    if args.cmd == "init":
+        return cmd_init(
+            pool=args.pool, mountpoint=args.mountpoint, devices=args.devices,
+            redundancy=args.redundancy, min_zone_bytes=args.min_zone_mib * BYTES_PER_MIB,
+            state_dir=args.state_dir, loop_only=args.loop_only, force_wipe=args.force_wipe,
+        )
+    if args.cmd == "status":
+        return cmd_status(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)
+    if args.cmd == "reprotect":
+        return cmd_reprotect(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
+    if args.cmd == "add":
+        return cmd_add(pool=args.pool, device=args.device, state_dir=args.state_dir, loop_only=args.loop_only, force_wipe=args.force_wipe)
+    if args.cmd == "remove":
+        return cmd_remove(pool=args.pool, target=args.device, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
+    if args.cmd == "assemble":
+        return cmd_assemble(pool=args.pool, mountpoint=args.mountpoint, state_dir=args.state_dir, loop_only=args.loop_only)
+    if args.cmd == "scrub":
+        return cmd_scrub(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)
+    if args.cmd == "monitor":
+        return cmd_monitor(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only)
+    if args.cmd == "replace":
+        return cmd_replace(pool=args.pool, old_target=args.old, new_device=args.new, state_dir=args.state_dir, loop_only=args.loop_only, force_wipe=args.force_wipe)
+    if args.cmd == "set-redundancy":
+        return cmd_set_redundancy(pool=args.pool, target_redundancy=args.redundancy, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
+    raise TranscendSysError(f"unknown command: {args.cmd}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        operation_timeout_seconds()
+        res = _dispatch(args)
+    except (TranscendSysError, AssertionError, ValueError) as exc:
+        print(f"transcendraid error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    elif args.cmd == "plan":
+        _print_plan(res)
+    else:
+        _print_status(res)
+        for warning in res.get("alias_warnings", []):
+            print(warning, file=sys.stderr)
+    if args.cmd == "monitor" and res["action"] == "alert_only":
+        if not args.json and res.get("auto_reprotect_error"):
+            print(res["auto_reprotect_error"], file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run TranscendRAID scrub monthly (%i)
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+Unit=transcendraid-scrub@%i.service
+
+[Install]
+WantedBy=timers.target

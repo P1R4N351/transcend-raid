@@ -1,0 +1,8 @@
+[Unit]
+Description=TranscendRAID monthly btrfs checksum scrub (%i)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/transcend-raid/transcendraid.py --json scrub --pool %i
+TimeoutStartSec=21600
