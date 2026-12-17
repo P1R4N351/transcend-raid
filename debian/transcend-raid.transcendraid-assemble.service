@@ -1,10 +1,10 @@
 [Unit]
-Description=Assemble and mount TranscendRAID pools
+Description=Assemble and mount TranscendRAID pools and start their timers
 Documentation=https://github.com/P1R4N351/transcend-raid
-DefaultDependencies=no
-After=local-fs.target systemd-udev-trigger.service
-Before=middlewared.service shutdown.target
-Conflicts=shutdown.target
+# Default dependencies: runs after basic.target. TranscendNAS assembles its pools earlier, inside
+# the middleware's boot-time pool import, before shares are exported; this unit then finds them
+# mounted and only starts their timers. Ordering it against middlewared.service would create a
+# cycle there, because the middleware starts before local-fs.target.
 ConditionDirectoryNotEmpty=/data/subsystems/transcendraid
 
 [Service]

@@ -1,3 +1,13 @@
+transcend-raid (0.1.1+230bc3c) unstable; urgency=medium
+
+  * transcendraid-assemble.service: use default dependencies and drop the
+    ordering against middlewared.service. On TranscendNAS the middleware
+    starts before local-fs.target, so the old ordering formed a cycle and
+    systemd dropped middlewared's start job at boot. TranscendNAS now
+    assembles pools inside its boot-time pool import.
+
+ -- PiSCES <282074240+P1R4N351@users.noreply.github.com>  Thu, 17 Dec 2026 07:30:00 +0000
+
 transcend-raid (0.1.0+230bc3c) unstable; urgency=medium
 
   * Package TranscendRAID at upstream commit 230bc3c9 for TranscendNAS.

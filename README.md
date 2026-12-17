@@ -45,9 +45,10 @@ pass `--state-dir`, to use another directory.
 
 The package installs:
 
-- `transcendraid-assemble.service`: assembles and mounts every pool with saved
-  state at boot, before the appliance middleware starts its sharing services,
-  then starts each pool's timers.
+- `transcendraid-assemble.service`: after `basic.target`, assembles and mounts
+  every pool with saved state that is not mounted yet, then starts each pool's
+  timers. On TranscendNAS the middleware has already mounted the pools during
+  its boot-time pool import, before any share is exported.
 - `transcendraid-monitor@<pool>.timer`: health check every five minutes. A
   degraded pool is re-protected on the surviving drives when they have room.
 - `transcendraid-scrub@<pool>.timer`: monthly Btrfs checksum scrub.
