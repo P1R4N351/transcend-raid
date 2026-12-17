@@ -1,0 +1,22 @@
+Source: transcend-raid
+Section: admin
+Priority: optional
+Maintainer: PiSCES <282074240+P1R4N351@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), python3:any, python3-pytest <!nocheck>
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/P1R4N351/transcend-raid
+Vcs-Git: https://github.com/P1R4N351/transcend-raid.git
+
+Package: transcend-raid
+Architecture: all
+Depends: ${misc:Depends}, python3 (>= 3.11), mdadm, btrfs-progs, util-linux, fdisk, parted, udev, mount
+Description: mixed-size drive pooling on Linux md RAID and Btrfs
+ TranscendRAID slices drives of different sizes into zones, builds a Linux md
+ RAID1, RAID5 or RAID6 array for each zone, and joins the arrays under one
+ Btrfs filesystem. With single redundancy the protected capacity is the total
+ of all drives less the largest; with dual redundancy, less the two largest.
+ Capacity that no partner drive can protect is reported separately and kept
+ out of the filesystem. Drives can be added, removed or replaced online, and
+ a pool that loses a drive re-protects itself on the survivors when they have
+ room.

@@ -1,0 +1,17 @@
+[Unit]
+Description=Assemble and mount TranscendRAID pools
+Documentation=https://github.com/P1R4N351/transcend-raid
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Before=middlewared.service shutdown.target
+Conflicts=shutdown.target
+ConditionDirectoryNotEmpty=/data/subsystems/transcendraid
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -B /usr/lib/transcend-raid/transcendraid_assemble_all.py
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target

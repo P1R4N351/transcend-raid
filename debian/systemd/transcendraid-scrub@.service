@@ -1,0 +1,9 @@
+[Unit]
+Description=TranscendRAID Btrfs checksum scrub (%i)
+After=transcendraid-assemble.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/transcendraid --json scrub --pool %i
+# A scrub reads every allocated block; large pools take longer than any fixed limit.
+TimeoutStartSec=infinity

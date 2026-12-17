@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: transcend-raid
+Upstream-Contact: PiSCES <282074240+P1R4N351@users.noreply.github.com>
+Source: https://github.com/P1R4N351/transcend-raid
+
+Files: *
+Copyright: 2026 PiSCES - The Piranesi-Satraj Composite Expert System
+License: MPL-2.0
+ On Debian systems, the complete text of the Mozilla Public License 2.0 can
+ be found in /usr/share/common-licenses/MPL-2.0.

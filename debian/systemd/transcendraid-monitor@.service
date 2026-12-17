@@ -1,0 +1,9 @@
+[Unit]
+Description=TranscendRAID health check and automatic re-protection (%i)
+After=transcendraid-assemble.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/transcendraid --json monitor --pool %i
+# A repair may chain several operations, each with its own deadline.
+TimeoutStartSec=infinity

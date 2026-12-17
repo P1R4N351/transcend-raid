@@ -1,0 +1,8 @@
+transcend_raid/transcend_*.py usr/lib/transcend-raid
+transcend_raid/transcendraid.py usr/lib/transcend-raid
+debian/scripts/transcendraid usr/sbin
+debian/scripts/transcendraid_assemble_all.py usr/lib/transcend-raid
+debian/systemd/transcendraid-monitor@.service usr/lib/systemd/system
+debian/systemd/transcendraid-monitor@.timer usr/lib/systemd/system
+debian/systemd/transcendraid-scrub@.service usr/lib/systemd/system
+debian/systemd/transcendraid-scrub@.timer usr/lib/systemd/system

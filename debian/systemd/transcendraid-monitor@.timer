@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the TranscendRAID health check every 5 minutes (%i)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=transcendraid-monitor@%i.service
+
+[Install]
+WantedBy=timers.target

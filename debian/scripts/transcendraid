@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PiSCES - The Piranesi-Satraj Composite Expert System.
+#
+# TranscendRAID command line. Pool state lives in /data/subsystems/transcendraid,
+# which appliance upgrades carry forward; set TRANSCENDRAID_STATE_DIR to use
+# another directory. A --state-dir given on the command line wins, because the
+# parser keeps the last occurrence.
+set -eu
+: "${TRANSCENDRAID_STATE_DIR:=/data/subsystems/transcendraid}"
+exec /usr/bin/python3 -B /usr/lib/transcend-raid/transcendraid.py --state-dir "$TRANSCENDRAID_STATE_DIR" "$@"
