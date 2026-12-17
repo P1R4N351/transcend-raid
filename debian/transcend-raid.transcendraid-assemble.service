@@ -11,7 +11,8 @@ ConditionDirectoryNotEmpty=/data/subsystems/transcendraid
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/python3 -B /usr/lib/transcend-raid/transcendraid_assemble_all.py
-TimeoutStartSec=10min
+# Mounting a large pool can take many minutes; each step inside has its own deadline.
+TimeoutStartSec=infinity
 
 [Install]
 WantedBy=multi-user.target

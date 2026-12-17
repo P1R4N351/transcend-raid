@@ -10,7 +10,7 @@ Vcs-Git: https://github.com/P1R4N351/transcend-raid.git
 
 Package: transcend-raid
 Architecture: all
-Depends: ${misc:Depends}, python3 (>= 3.11), mdadm, btrfs-progs, util-linux, fdisk, parted, udev, mount
+Depends: ${misc:Depends}, python3 (>= 3.11), mdadm, btrfs-progs, fdisk, parted, udev, mount
 Description: mixed-size drive pooling on Linux md RAID and Btrfs
  TranscendRAID slices drives of different sizes into zones, builds a Linux md
  RAID1, RAID5 or RAID6 array for each zone, and joins the arrays under one

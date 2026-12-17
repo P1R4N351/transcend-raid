@@ -1,3 +1,41 @@
+transcend-raid (0.2.0~beta1+1be51a34) experimental; urgency=medium
+
+  * Beta. Upstream commit 1be51a34, see UPSTREAM.md.
+  * A pool starts when a drive is missing at boot. udev had put the other
+    slices into arrays that wait for it, and mdadm could not use them.
+    assemble stops such an array and starts it without the drive, after it
+    has waited 30 seconds for it (TRANSCENDRAID_DISK_WAIT_SEC).
+  * README.md: the recovery procedure works on a host that has booted with the
+    drives attached, also when one is missing.
+  * A pool that lacks a drive starts again after a power failure during
+    writes. assemble starts it, or names the drive to attach first;
+    --without-missing starts it when that drive is gone. status names the
+    zones to scrub.
+  * A power failure at the moment an emptied array leaves the filesystem no
+    longer keeps the pool from mounting.
+  * reprotect, add and replace record their steps, as remove did. After an
+    interruption the same command continues. An addition or a replacement can
+    also be finished on another disk.
+  * assemble makes the arrays of the pool writable. Debian keeps assembled
+    arrays read-only until the first write (md start_ro=1), and no resync or
+    rebuild began before that.
+  * A drive that left the pool and is attached again no longer takes a zone's
+    name from the current array at boot.
+  * A partition that md marked faulty stays out of the rebuilt zone and is
+    quarantined.
+  * A slow udev no longer makes a command fail after it created an array.
+  * Zones are also cut at the capacities that drives are sold in, so that a
+    drive added later reaches the protected capacity of a fresh layout. New
+    command relayout splits a zone for a drive of another size.
+  * No layout asks a drive for more than 128 partitions.
+  * scrub, mount and changes of the filesystem may take up to seven days, as
+    the other long operations. A scrub was stopped after six hours before.
+  * transcendraid-assemble.service: no start timeout.
+  * Install README.md and docs/OPERATIONS.md. Drop the dependency on
+    util-linux, which is essential.
+
+ -- PiSCES <282074240+P1R4N351@users.noreply.github.com>  Thu, 17 Dec 2026 20:28:15 +0000
+
 transcend-raid (0.1.1+230bc3c) unstable; urgency=medium
 
   * transcendraid-assemble.service: use default dependencies and drop the
