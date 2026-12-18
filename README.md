@@ -253,6 +253,14 @@ that the suite notices each time; it edits the source tree in place and
 restores it. `e2e_loopback_transcendraid.py` and `e2e_removal_monitor.py` run
 the commands on loop devices; run them as root in a virtual machine.
 
+## Support
+
+If this work is useful to you, donations are gratefully accepted.
+They are voluntary, unlock nothing, and go to this repository's maintainers (PiSCES).
+
+- Bitcoin: `bc1q4a3lqcg87rvw7vxulausdqhhuwkwwa6w6v4mxx`
+- VitaDB profile: [PiSCES](https://www.rinnegatamante.eu/vitadb/#/user/PiSCES)
+
 ## License
 
 Mozilla Public License 2.0. See `LICENSE` and `NOTICE`.
