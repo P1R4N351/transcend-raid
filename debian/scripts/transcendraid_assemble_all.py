@@ -71,7 +71,7 @@ def main():
                 log(f'{name}: assembly failed; the pool stays unmounted')
                 continue
         timers = [f'transcendraid-monitor@{name}.timer', f'transcendraid-scrub@{name}.timer']
-        if subprocess.run([SYSTEMCTL, 'start', '--no-block', *timers], stdin=subprocess.DEVNULL).returncode != 0:
+        if subprocess.run([SYSTEMCTL, 'enable', '--now', '--no-block', *timers], stdin=subprocess.DEVNULL).returncode != 0:
             log(f'{name}: could not start {", ".join(timers)}')
     return 1 if failures else 0
 
