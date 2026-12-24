@@ -1,3 +1,25 @@
+transcend-raid (0.2.0~beta2+71a55988) experimental; urgency=medium
+
+  * Beta. Upstream commit 71a55988, see UPSTREAM.md.
+  * set-redundancy records its steps. After a kill or a power failure the
+    same command goes on, and the other redundancy goes back. Before, an
+    interrupted conversion could keep the pool from mounting, or leave it
+    half converted while status said PROTECTED.
+  * A command that goes on after a power failure wakes the new array it
+    finds and waits for md before it adds the array to the filesystem. With
+    Debian's md (start_ro=1) the first reprotect after such a boot could
+    stop at its readback.
+  * monitor alerts while a scrub is due after a power failure.
+  * replace keeps the records of the other drives' unused space.
+  * With dual redundancy, reprotect empties the zones that leave the pool
+    last, as set-redundancy does, so that they can take data until then.
+  * New command destroy: unmounts the pool, stops its arrays, deletes its
+    partitions on the attached drives and its saved state. It refuses
+    without --yes.
+  * The tests close their files.
+
+ -- PiSCES <282074240+P1R4N351@users.noreply.github.com>  Thu, 24 Dec 2026 03:57:51 +0000
+
 transcend-raid (0.2.0~beta1+1be51a34) experimental; urgency=medium
 
   * Beta. Upstream commit 1be51a34, see UPSTREAM.md.
