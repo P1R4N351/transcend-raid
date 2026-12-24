@@ -1,3 +1,20 @@
+transcend-raid (0.2.0~beta3+49b98ac1) experimental; urgency=medium
+
+  * Beta. Upstream commit 49b98ac1, see UPSTREAM.md.
+  * init and assemble start the pool's monitor and scrub timers. Before,
+    a new pool, or one assembled by hand, had no health check until the
+    next boot.
+  * destroy stops and disables the pool's timers and clears a failed
+    monitor run. Before, the monitor failed every five minutes until the
+    next boot.
+  * Both apply to pools in /data/subsystems/transcendraid, the directory
+    the timers check. For a pool in another directory the commands leave
+    the timers alone.
+  * destroy without --json printed a Python traceback after it had
+    destroyed the pool. It now says what it did.
+
+ -- PiSCES <282074240+P1R4N351@users.noreply.github.com>  Thu, 24 Dec 2026 17:07:38 +0000
+
 transcend-raid (0.2.0~beta2+71a55988) experimental; urgency=medium
 
   * Beta. Upstream commit 71a55988, see UPSTREAM.md.
