@@ -188,6 +188,67 @@ def account_unpartitioned_ends(state: dict[str, Any], journal: dict[str, Any] | 
             tails.append(unpartitioned_tail(did, start, end))
 
 
+def _zone_claimed_spans(state: dict[str, Any], drive_id: str) -> list[tuple[int, int]]:
+    """Byte intervals on drive_id currently enrolled in any zone."""
+    assert drive_id, "drive_id must be non-empty"
+    return [(z["start_byte"], z["start_byte"] + z["span_bytes"]) for z in state["zones"]
+            if any(m["drive_id"] == drive_id for m in z["members"])]
+
+
+def _matching_free_part(drv: dict[str, Any], prev: dict[str, Any], claimed: list[tuple[int, int]]) -> dict[str, Any] | None:
+    """Return drv partition matching prev if it lies outside every enrolled zone span."""
+    if prev.get("part_num") is None:
+        return None
+    p_lo, p_hi = prev["start_byte"], prev["start_byte"] + prev["span_bytes"]
+    if any(lo < p_hi and p_lo < hi for lo, hi in claimed):
+        return None
+    for part in drv.get("partitions", []):
+        if (part.get("part_num") == prev["part_num"] and part.get("start_byte") == prev["start_byte"]
+                and part.get("span_bytes") == prev["span_bytes"]):
+            return part
+    return None
+
+
+def _keep_prev_tail(
+    prev: dict[str, Any], merged: list[dict[str, Any]], drv: dict[str, Any], claimed: list[tuple[int, int]]
+) -> None:
+    """Preserve one surviving drive tail record or restore its untouched partition identity."""
+    p_lo, p_hi = prev["start_byte"], prev["start_byte"] + prev["span_bytes"]
+    free_part = _matching_free_part(drv, prev, claimed)
+    exact = next((t for t in merged if t.get("drive_id") == prev.get("drive_id") and t.get("start_byte") == p_lo
+                  and t.get("span_bytes") == prev["span_bytes"]), None)
+    if exact is not None:
+        if free_part is not None and exact.get("part_num") is None:
+            exact["part_num"] = free_part["part_num"]
+            exact["part_path"] = free_part.get("part_path")
+        return
+    overlaps_tail = any(t.get("drive_id") == prev.get("drive_id") and "start_byte" in t and "span_bytes" in t
+                        and t["start_byte"] < p_hi and p_lo < t["start_byte"] + t["span_bytes"] for t in merged)
+    if overlaps_tail or any(lo < p_hi and p_lo < hi for lo, hi in claimed):
+        return
+    kept = dict(prev)
+    if kept.get("part_num") is not None and free_part is None:
+        kept["part_num"], kept["part_path"] = None, None
+    elif free_part is not None:
+        kept["part_path"] = free_part.get("part_path")
+    merged.append(kept)
+
+
+def _merge_surviving_tails(
+    state: dict[str, Any], retired: set[str], new_id: str, tails: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Carry surviving drives' unclaimed lower tails and untouched partitioned-tail identities across replace."""
+    assert isinstance(tails, list), "tails must be a list"
+    drives = {d["drive_id"]: d for d in state["drives"] if d.get("status") not in ("removed", "replaced", "failed")}
+    merged = [dict(t) for t in tails]
+    for prev in state.get("unprotected_tails") or []:
+        did = prev.get("drive_id")
+        if did in retired or did == new_id or did not in drives or "start_byte" not in prev or "span_bytes" not in prev:
+            continue
+        _keep_prev_tail(prev, merged, drives[did], _zone_claimed_spans(state, did))
+    return merged
+
+
 def commit(state: dict[str, Any], journal: dict[str, Any], drive_rec: dict[str, Any]) -> None:
     """Retire the replaced drive and any earlier disk, set the final tails and drop the journal."""
     retired = {journal["old_id"], *journal["previous_ids"]} - {None}
@@ -205,7 +266,7 @@ def commit(state: dict[str, Any], journal: dict[str, Any], drive_rec: dict[str, 
         if tail.get("drive_id") == journal["new_id"] and tail.get("part_num") is not None:
             tail["part_path"] = paths[tail["part_num"]]
         tails.append(tail)
-    state["unprotected_tails"] = tails
+    state["unprotected_tails"] = _merge_surviving_tails(state, retired, journal["new_id"], tails)
     state["zones"].sort(key=lambda z: z["zone_idx"])
     del state[KEYS[kind(journal)]]
     account_unpartitioned_ends(state)

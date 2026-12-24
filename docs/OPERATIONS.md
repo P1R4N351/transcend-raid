@@ -8,6 +8,7 @@ Reference for the layout, the pending states, the messages and the recovery step
 - [Adding and replacing drives](#adding-and-replacing-drives)
 - [Interrupted replacement or addition](#interrupted-replacement-or-addition)
 - [Zone splits](#zone-splits)
+- [Redundancy conversion](#redundancy-conversion)
 - [Interrupted reprotect](#interrupted-reprotect)
 - [A drive that is missing at boot](#a-drive-that-is-missing-at-boot)
 - [After a power failure](#after-a-power-failure)
@@ -40,7 +41,7 @@ For a PROTECTED pool, `--json status` also reports `relayout`: the zone splits t
 
 `monitor` exits 0 for a healthy pool with nothing pending, and after a successful repair. It exits 1 with `action=alert_only` when the pool needs attention: a repair that cannot be made, a missing zone, or a pending operation that waits for its command. During a removal it reports `removal_in_progress` while a pool operation holds the lock and the arrays are healthy. It reports `removal_syncing` during a verified initial MD build. A removal that stopped needs attention even when all arrays are healthy. Both text and JSON status show the outstanding operation and the command to resume it. `--json monitor` prints its findings before exiting.
 
-`monitor` does not report `scrub_due` (see [After a power failure](#after-a-power-failure)); `status` does.
+`monitor` also exits 1 with `action=alert_only` while `status` lists zones under `scrub_due` (see [After a power failure](#after-a-power-failure)).
 
 ## Adding and replacing drives
 
@@ -87,6 +88,10 @@ The split saves a record, `pending_relayout`, before its first command. The reco
 - `assemble` mounts the zone being split only while it still carries the pool's filesystem. It mounts a piece that was being added only under its planned UUID and with the pool's filesystem on it.
 - While a split is pending, `add`, `replace`, `remove`, `set-redundancy` and `scrub` refuse and name the command that finishes it. `status` shows the record and, as `relayout_status`, that command. `monitor` exits 1 with `action=alert_only` and starts no repair.
 - If a drive fails while a split is pending, run `reprotect`. It drops a split whose zone still holds its data and finishes any other with the drives that are present, then repairs the pool as usual. A piece is built from those of its planned drives that are present and carry its partition. With too few of them for the pool's redundancy, their partitions become unprotected tails. If the lost drive was a member of the zone being split, that zone's array may still list its slice: `reprotect` stops the array, which it knows by the UUID in the record, and does not write to the lost drive. A drive that is failing but that md still counts as a working member is treated as present; fail or detach it first.
+
+## Redundancy conversion
+
+`set-redundancy` empties one zone after another and builds each again for the new redundancy. Before the first step it saves a record, `pending_conversion`, with the target, and it saves the pool state after every zone. If the command stops, run it again: it goes on where it stopped. Run it with the other redundancy to go back. After a reboot, run `assemble` first. Until the last zone is converted, the pool counts as single redundancy. `status` shows how far the conversion got and names both commands (`conversion_status`); `add`, `remove` and `relayout` refuse and name them too. If a drive fails meanwhile, `monitor` or `reprotect` repairs the pool at single redundancy, or `replace` puts a new drive in its place; then finish the conversion or go back. `monitor` and `reprotect` also finish a zone that the command has left half done, but they start on no other. While an interrupted conversion is pending, `monitor` exits 1 with `action=alert_only`. While one runs, it reports `conversion_in_progress`, or the same alert if a drive is gone or a zone with data lacks a member. A conversion that fails before its first zone is converted is dropped, and the pool keeps its redundancy. When the target is `ddr`, zones that only two drives share leave the pool last: their data moves to the other zones, and their space becomes an unprotected tail. When the target is `sdr`, space above the highest zone that two drives share becomes new zones at the end; if that part is interrupted, the same command or `relayout` finishes it. An older version of the tool does not know the record: do not go back to one while a conversion is pending.
 
 ## Interrupted reprotect
 
@@ -166,7 +171,7 @@ When `scrub` or `reprotect` reports damaged data, restore or delete the damaged 
 find /mnt/tank -type f ! -exec sh -c 'cat "$1" > /dev/null 2>&1' _ {} \; -print
 ```
 
-`reprotect`, `remove`, `relayout` and some steps of `add` and `replace` take an array out of the filesystem after they have emptied it. If the power fails at exactly that moment, the filesystem still counts the array and does not mount. `assemble` then takes it out and says so. Nothing is lost; run the interrupted command again.
+`reprotect`, `remove`, `relayout`, `set-redundancy` and some steps of `add` and `replace` take an array out of the filesystem after they have emptied it. If the power fails at exactly that moment, the filesystem still counts the array and does not mount. `assemble` then takes it out and says so. Nothing is lost; run the interrupted command again.
 
 After a boot, Linux can keep an array read-only until the first write; Debian sets md up that way. No resync and no rebuild begins before that. `assemble` therefore makes the arrays of the mounted pool writable, and every command that waits for an array does the same first.
 

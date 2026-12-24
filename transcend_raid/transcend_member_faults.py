@@ -80,26 +80,6 @@ def save_kicked(state, zone, fault, md_uuid, save):
         save()
 
 
-def copy_verdicts(source, target):
-    """Copy each md_failure record of source onto the same partition of target, which keeps an earlier one. True
-    when target changed."""
-    parts = {(d["drive_id"], p["part_num"]): p for d in target["drives"] for p in d["partitions"]}
-    changed = False
-    for drive in source["drives"]:
-        for part in drive["partitions"]:
-            record = part.get("md_failure")
-            if not record:
-                continue
-            dest = parts.get((drive["drive_id"], part["part_num"]))
-            if dest is None:
-                raise TranscendSysError(f"no saved partition record for the failed member {drive['drive_id']} "
-                                        f"partition {part['part_num']}")
-            if not dest.get("md_failure"):
-                dest["md_failure"] = dict(record)
-                changed = True
-    return changed
-
-
 def excluded(state):
     """(drive_id, part_num) of every slice a repair leaves out: quarantined, or recorded as failed by md."""
     return {(d["drive_id"], p["part_num"]) for d in state["drives"] for p in d["partitions"]

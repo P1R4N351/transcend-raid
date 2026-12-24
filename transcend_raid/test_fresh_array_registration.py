@@ -1,6 +1,5 @@
 """Verify that callers register a newly created MD only after clearing old signatures."""
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -76,17 +75,10 @@ class FreshArrayRegistrationTests(TestCase):
                      loop_only=False, force_wipe=False))
 
     def test_replacement_unlocks_zone(self):
-        # A replace opens a zone through the same array step as an add.
+        # A replace, a split and set-redundancy open a zone through the same array step as an add.
         progress = {"phase": "partitioned", "md_uuid": "00000000:00000000:00000000:00000001"}
         self.witness(ext, lambda: ext._open_array(self.state, dict(self.zone), progress, lambda: None, False,
                                                   lambda *args, **kwargs: set()))
-
-    def test_redundancy_change_promotes_upper_band(self):
-        self.state["drives"].append({"drive_id": "d1", "partitions": []})
-        drives = [SimpleNamespace(drive_id=did, size_bytes=256*MIB) for did in ("d0", "d1")]
-        self.witness(ext, lambda: ext.promote_upper_bands(pool="trtest", state=self.state, online_drives=drives,
-                     subdivide_span_fn=lambda start, size, minimum: [(start, size)],
-                     ensure_tail_partition_fn=lambda d, *args: ("/dev/" + d["drive_id"], 1)))
 
     def test_rebuild_journaled_evacuated_zone(self):
         self.stub(removal, "_stop_evacuated_array")

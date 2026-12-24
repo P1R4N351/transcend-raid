@@ -48,27 +48,16 @@ class TailReuseTests(unittest.TestCase):
 
     def test_a_promotion_cuts_whole_tails_too(self):
         band = tm.usable_span(exact_gb(40000))
-        state = {"pool": "trtest", "redundancy": "sdr", "mountpoint": "/mnt/test", "unprotected_tails": [],
-                 "min_zone_bytes": tm.DEFAULT_MIN_ZONE_BYTES, "zones": [],
+        state = {"pool": "trtest", "redundancy": "sdr", "min_zone_bytes": tm.DEFAULT_MIN_ZONE_BYTES, "zones": [],
                  "drives": [{"drive_id": did, "path": f"/dev/{did}", "partitions": [
-                     {"part_num": 1, "part_path": f"/dev/{did}p1", "start_byte": tm.GPT_HEAD_BYTES, "span_bytes": band,
+                     {"part_num": 1, "part_path": f"/dev/{did}p1", "partuuid": f"guid-{did}", "start_byte": tm.GPT_HEAD_BYTES, "span_bytes": band,
                       "zone_idx": None}]} for did in ("d0", "d1")]}
         drives = [SimpleNamespace(drive_id=did, size_bytes=exact_gb(40000)) for did in ("d0", "d1")]
-
-        def ensure(drive, start, span, _pool):
-            drive["partitions"] = [p for p in drive["partitions"] if p["zone_idx"] is not None
-                                   or not (p["start_byte"] < start + span and start < p["start_byte"] + p["span_bytes"])]
-            number = 1 + max((p["part_num"] for p in drive["partitions"]), default=0)
-            drive["partitions"].append({"part_num": number, "part_path": f"{drive['path']}p{number}", "start_byte": start,
-                                        "span_bytes": span, "zone_idx": None})
-            return f"{drive['path']}p{number}", number
-
-        with mock.patch.object(ext, "create_md_zone", return_value="/dev/md/new"), mock.patch.object(ext, "run_cmd"):
-            ext.promote_upper_bands(pool="trtest", state=state, online_drives=drives,
-                                    subdivide_span_fn=ops._subdivide_span, ensure_tail_partition_fn=ensure)
-        self.assertGreater(len(state["zones"]), 8)
-        self.assertEqual(sum(z["span_bytes"] for z in state["zones"]), band)
-        self.assertLessEqual(widest(state["zones"]), TB + tm.ALIGN_BYTES)
+        pieces = ext.plan_upper_bands(state, drives, ops._subdivide_span)
+        self.assertGreater(len(pieces), 8)
+        self.assertEqual(sum(p["span_bytes"] for p in pieces), band)
+        self.assertLessEqual(widest(pieces), TB + tm.ALIGN_BYTES)
+        self.assertEqual([p["slots"]["d1"]["delete"] for p in pieces], [[[1, "guid-d1"]]] + [[]] * (len(pieces) - 1), "the one tail goes once")
 
     def test_standard_drives_reach_the_optimum_with_partition_records_kept(self):
         for size_of, seed in ((exact_gb, 20261217), (idema_gb, 20261218)):

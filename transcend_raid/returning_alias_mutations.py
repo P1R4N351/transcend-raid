@@ -9,8 +9,6 @@ RETURNING_ALIAS_MUTATIONS = [
      'or roster.get(rec["devid"]) != (device, uuid)', '', True),
     ("returning_name_rechecks_live_roster_during_release", "transcend_returning_alias.py",
      'retired._mounted_members(state, actual) != roster or ', '', True),
-    ("reprotect_retains_excluded_sibling_identity", "transcend_ops.py",
-     '    returning.remember_siblings(state, z, new_real, sources, drive_by_id)', '    pass', True),
     ("sibling_recovery_refuses_foreign_partition_identity", "transcend_returning_alias.py",
      'if saved and measured != saved:', 'if False:', True),
 ]
@@ -32,8 +30,4 @@ RETURNING_ALIAS_MUTATIONS += [
      'uuid != journal.get("new_uuid") or ', '', True),
     ("later_rebuild_requires_registered_source", "transcend_recovery_names.py",
      '!= (uuid, devid, fsid):', '!= (uuid, receipt.get("devid"), fsid):', True),
-    ("later_rebuild_updates_prior_receipts", "transcend_ops.py",
-     '        recovery_names.finish_rebuild(state, z, new_real, transition)', '        pass', True),
-    ("retired_rebuild_discards_prior_receipts", "transcend_ops.py",
-     '            recovery_names.finish_rebuild(state, z, None, transition)', '            pass', True),
 ]

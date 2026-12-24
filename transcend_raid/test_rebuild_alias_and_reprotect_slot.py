@@ -1129,33 +1129,6 @@ class RebuildAliasTests(TestCase):
 
 
 class ReprotectSlotAndGuardTests(TestCase):
-    def test_reprotect_excludes_quarantined_slot_and_wipes_before_btrfs_add(self):
-        z = {"zone_idx": 3, "md_path": "/dev/md/trtest_z3", "start_byte": 4 * MIB,
-             "span_bytes": 128 * MIB, "raid_level": "raid1", "raid_devices": 2,
-             "members": [{"drive_id": "d4", "part_num": 4, "part_path": "/dev/loop4p4"},
-                         {"drive_id": "d5", "part_num": 4, "part_path": "/dev/loop5p4"},
-                         {"drive_id": "d3", "part_num": 4, "part_path": "/dev/loop3p4#detached-d3", "quarantined_slot": True}]}
-        state = {"redundancy": "ddr", "unprotected_tails": [], "drives": [
-            {"drive_id": "d4", "partitions": [{"part_num": 4, "zone_idx": 3}]},
-            {"drive_id": "d5", "partitions": [{"part_num": 4, "zone_idx": 3}]}]}
-        by_id = {d["drive_id"]: d for d in state["drives"]}
-        cmds = []
-        with patch.object(ops, "btrfs_device_count", return_value=2), patch.object(ops, "evacuate_btrfs_device"), \
-             patch.object(ops, "stop_md_zone"), patch.object(ops, "run_cmd", side_effect=lambda a, **k: cmds.append(a) or Mock(returncode=0)), \
-             patch.object(ops, "create_md_zone", return_value="/dev/md126") as mk:
-            dropped = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d3"}, drive_by_id=by_id, save=lambda: None)
-        self.assertIsNone(dropped)
-        mk.assert_not_called()
-        self.assertEqual([t["drive_id"] for t in state["unprotected_tails"]], ["d4", "d5"])
-        z["members"].append({"drive_id": "d6", "part_num": 4, "part_path": "/dev/loop6p4"})
-        cmds.clear()
-        with patch.object(ops, "btrfs_device_count", return_value=2), patch.object(ops, "evacuate_btrfs_device"), \
-             patch.object(ops, "stop_md_zone"), patch.object(ops, "run_cmd", side_effect=lambda a, **k: cmds.append(a) or Mock(returncode=0)), \
-             patch.object(ops, "create_md_zone", return_value="/dev/md126") as mk:
-            rebuilt = ops._reprotect_one_zone(z=z, state=state, mountpoint="/mnt/t", surviving_ids={"d4", "d5", "d6", "d3"}, drive_by_id=by_id, save=lambda: None)
-        self.assertEqual(len(rebuilt["members"]), 3)
-        self.assertLess(cmds.index(["wipefs", "-a", "/dev/md126"]), cmds.index(["btrfs", "device", "add", "-f", "/dev/md126", "/mnt/t"]))
-
     def test_cmd_assemble_invokes_retired_replay_and_retired_guards(self):
         state = {"pool": "trtest", "mountpoint": "/mnt/t", "btrfs_uuid": "11111111-1111-1111-1111-111111111111", "zones": [], "drives": []}
         with patch.object(ops, "pool_lock"), patch.object(ops, "load_state", return_value=state), \

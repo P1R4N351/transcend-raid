@@ -22,9 +22,10 @@ NOTE = ("the power failed while an emptied array was leaving the filesystem or a
 
 
 def in_transit(state, steps):
-    """The zones whose array a pending command may be taking out of the filesystem or putting into it. `steps` are the
-    half-done widenings and zone openings of a pending add or replace, by zone; a widening that grows its array in place
-    leaves it in the filesystem."""
+    """The zones whose array a pending command may be taking out of the filesystem or putting into it. A conversion does that
+    under the journal of a zone rebuild. One that opens new zones afterwards has no zone of its own in the saved state: it
+    counts as None, so that every saved zone must have its array. `steps` are the half-done widenings and zone openings of a
+    pending add or replace, by zone; a widening that grows its array in place leaves it in the filesystem."""
     journals = [state.get(key) or {} for key in ("pending_remove", "pending_reprotect", "pending_relayout")]
     journals.append((state.get("pending_reclaim") or {}).get("fallback") or {})
     return ({journal["zone_idx"] for journal in journals if "zone_idx" in journal}

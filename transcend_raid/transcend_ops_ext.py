@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import copy
 import os
 from typing import Any
 
@@ -19,6 +20,7 @@ from transcend_math import (
     select_zone_geometry,
     split_span,
     usable_span,
+    zone_redundancy,
 )
 from transcend_sys import (
     TranscendSysError,
@@ -374,6 +376,20 @@ def plan_tail(drive: dict[str, Any], start_byte: int, span_bytes: int) -> dict[s
     return {"part_num": num, "partuuid": str(uuid4()), "delete": [[int(p["part_num"]), p.get("partuuid")] for p in overlap]}
 
 
+def plan_slots(scratch: dict[str, dict[str, Any]], member_ids: list[str], start: int, span: int, zone_idx: int) -> dict[str, Any]:
+    """The partition that each drive gets for a new zone, by drive. `scratch` is a copy of the drive records, by drive. It
+    is changed as the partition tables will be, so that the plan for the next zone starts from there."""
+    slots = {}
+    for did in member_ids:
+        slot = plan_tail(scratch[did], start, span)
+        gone = {int(num) for num, _guid in slot["delete"]} | {int(slot["part_num"])}
+        scratch[did]["partitions"] = [p for p in scratch[did]["partitions"] if int(p["part_num"]) not in gone]
+        scratch[did]["partitions"].append({"part_num": slot["part_num"], "partuuid": slot["partuuid"], "start_byte": start,
+                                           "span_bytes": span, "zone_idx": zone_idx})
+        slots[did] = slot
+    return slots
+
+
 def taken_apart(state: dict[str, Any], journal: dict[str, Any], read_md: Any) -> set[int]:
     """Zones without an array because a half-done widening stopped or has not yet rebuilt it. Only these may be
     passed over by a probe of every array; any other missing array is still an error."""
@@ -499,7 +515,7 @@ def _widen_step(*, state: dict[str, Any], z: dict[str, Any], step: dict[str, Any
     part = new_part if owner == new_id else slice_of(state, owner, step["part_num"])
     helpers["widen_existing_zone"](
         state=state, z=z, new_drive_id=owner, new_part_path=part, new_part_num=step["part_num"],
-        redundancy=state["redundancy"], mountpoint=state["mountpoint"], state_dir=state_dir, pool=pool,
+        redundancy=zone_redundancy(z["raid_level"], z["raid_devices"]), mountpoint=state["mountpoint"], state_dir=state_dir, pool=pool,
         progress=progress, save=save,
     )
     if owner != new_id:
@@ -761,62 +777,32 @@ def band_slices(
     return fresh
 
 
-def promote_upper_bands(
-    *,
-    pool: str,
-    state: dict[str, Any],
-    online_drives: list[Any],
-    subdivide_span_fn: Any,
-    ensure_tail_partition_fn: Any,
-) -> None:
-    """Promote dormant upper bands that now meet min_drives (e.g. DDR -> SDR). A band is cut into no more zones than
-    its drives have free partitions, and stays unprotected when one of them has none."""
+def plan_upper_bands(state: dict[str, Any], online_drives: list[Any], subdivide_span_fn: Any) -> list[dict[str, Any]]:
+    """New zones in the bands above the highest zone that enough drives reach now (after DDR -> SDR, two of them). Each is
+    planned like the piece of a split: its number, its array's UUID and every drive's partition. A band is cut into no more
+    zones than its drives have free partitions, and stays unprotected when one of them has none. Nothing changes here."""
     min_req = min_drives_for_mode(state["redundancy"])
-    drive_by_id = {d["drive_id"]: d for d in state["drives"]}
+    drive_by_id = {d["drive_id"]: copy.deepcopy(d) for d in state["drives"]}
     max_existing = max((z["start_byte"] + z["span_bytes"] for z in state["zones"]), default=GPT_HEAD_BYTES)
     lims = [(d.drive_id, GPT_HEAD_BYTES + usable_span(d.size_bytes)) for d in online_drives]
-    next_idx = int(state.get("next_zone_idx", len(state["zones"])))
+    first = max([int(state.get("next_zone_idx", 0)), *(z["zone_idx"] + 1 for z in state["zones"])])
+    pieces: list[dict[str, Any]] = []
     bands = list(available_tail_bands(lims, drive_by_id, max_existing))
     for index, (prev, b, partners) in enumerate(bands):
         step = b - prev
         free = {did: MAX_PARTITIONS - len(drive_by_id[did]["partitions"]) for did in partners}
         room = band_room(bands, index, free, min_req)
         if len(partners) < min_req or room < 1:
-            for did in partners:
-                state["unprotected_tails"].append(
-                    {"drive_id": did, "start_byte": prev, "span_bytes": step, "part_path": None, "part_num": None}
-                )
             continue
         slices = band_slices(partners, drive_by_id, prev, b, state["min_zone_bytes"], subdivide_span_fn)
         if len(slices) > room:
-            pieces = max(1, min(8, room, step // state["min_zone_bytes"]))
-            slices = split_span(prev, step, state["min_zone_bytes"], pieces, max_pieces=room)
-        for sub_s, sub_sp in slices:
-            members: list[dict[str, Any]] = []
-            z_parts: list[str] = []
-            for did in partners:
-                p_path, p_num = ensure_tail_partition_fn(drive_by_id[did], sub_s, sub_sp, pool)
-                for p_rec in drive_by_id[did]["partitions"]:
-                    if p_rec["part_num"] == p_num:
-                        p_rec["zone_idx"] = next_idx
-                members.append({"drive_id": did, "part_path": p_path, "part_num": p_num})
-                z_parts.append(p_path)
-            geom = select_zone_geometry(len(z_parts), state["redundancy"])
-            assert geom is not None
-            lvl, width = geom
-            md_path = md_dev_path(pool, next_idx)
-            real_md = create_md_zone(md_path, lvl, z_parts, use_bitmap=(sub_sp >= 32 * 1024 * 1024))
-            run_cmd(["wipefs", "-a", real_md])
-            run_cmd(["btrfs", "device", "add", "-f", real_md, state["mountpoint"]], timeout=operation_timeout_seconds())
-            state["zones"].append(
-                {
-                    "zone_idx": next_idx, "md_path": md_path, "real_dev": real_md,
-                    "start_byte": sub_s, "span_bytes": sub_sp, "raid_level": lvl, "raid_devices": width,
-                    "usable_bytes": compute_zone_usable(sub_sp, lvl, width), "members": members,
-                }
-            )
-            next_idx += 1
-    state["next_zone_idx"] = next_idx
+            count = max(1, min(8, room, step // state["min_zone_bytes"]))
+            slices = split_span(prev, step, state["min_zone_bytes"], count, max_pieces=room)
+        for start, span in slices:
+            idx = first + len(pieces)
+            pieces.append({"zone_idx": idx, "start_byte": start, "span_bytes": span, "member_ids": list(partners),
+                           "md_uuid": fresh_md_uuid(), "slots": plan_slots(drive_by_id, partners, start, span, idx)})
+    return pieces
 
 
 def _drive_is_bound_to_target(d: dict[str, Any], real_new: str) -> bool:

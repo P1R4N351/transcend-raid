@@ -427,21 +427,6 @@ class ReservedNameTests(TestCase):
             with self.refused():
                 preflight(1 << 30)
 
-    def test_set_redundancy_refuses_before_it_takes_the_first_zone_apart(self):
-        self.reserve("md126")
-        plan = SimpleNamespace(zones=[], protected_usable_bytes=1 << 30)
-        with patch.object(ops, "pool_lock"), patch.object(ops, "_load_operational_state", return_value=self.state), \
-                patch.object(ops, "_is_mounted", return_value=True), patch.object(ops, "btrfs_device_count", return_value=2), \
-                patch.object(ops, "_collect_drive_views", return_value=([1, 2, 3, 4], [])), patch.object(ops, "plan_zones", return_value=plan), \
-                patch.object(ops, "btrfs_usage", return_value={"used_bytes": 0}), patch.object(ops, "save_state"), \
-                patch.object(ops, "cmd_status", return_value={}), patch.object(ops, "_convert_zones_redundancy") as convert:
-            with self.refused():
-                ops.cmd_set_redundancy(pool="trtest", target_redundancy="ddr", state_dir="/nowhere", loop_only=True)
-            convert.assert_not_called()
-            self.reserve("md121")
-            ops.cmd_set_redundancy(pool="trtest", target_redundancy="ddr", state_dir="/nowhere", loop_only=True)
-            convert.assert_called_once()
-
     def test_remove_refuses_before_it_records_a_zone_and_a_resumed_zone_is_left_to_its_journal(self):
         class Began(Exception):
             pass

@@ -54,7 +54,7 @@ class OperationTimeoutTests(unittest.TestCase):
                  ["btrfs", "device", "remove"], ["btrfs", "filesystem", "resize"])
         found = {tuple(start): [limit for _, words, limit in self.calls() if words[:len(start)] == start] for start in grows}
         self.assertEqual({start: len(limits) for start, limits in found.items()},
-                         {("mkfs.btrfs",): 1, ("mount",): 3, ("umount",): 1, ("btrfs", "scrub", "start"): 1, ("btrfs", "device", "add"): 6,
+                         {("mkfs.btrfs",): 1, ("mount",): 3, ("umount",): 2, ("btrfs", "scrub", "start"): 1, ("btrfs", "device", "add"): 4,
                           ("btrfs", "device", "remove"): 2, ("btrfs", "filesystem", "resize"): 1})
         self.assertEqual({limit for limits in found.values() for limit in limits}, {"operation_timeout_seconds()"})
 

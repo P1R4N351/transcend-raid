@@ -1,6 +1,5 @@
 """A slice that md marked faulty is recorded before a repair can erase md's verdict, left out of the rebuilt
 zone, and then quarantined. Nothing takes it back."""
-import shutil
 import tempfile
 import unittest
 from copy import deepcopy
@@ -112,18 +111,6 @@ class RecordTests(Pool):
         with self.assertRaisesRegex(TranscendSysError, "no partition record"):
             faults.record_failures(self.state, self.zone, {("d1", 5)}, "md_faulty", "old")
 
-    def test_verdicts_are_copied_onto_the_saved_state_which_keeps_an_earlier_one(self):
-        saved = deepcopy(self.state)
-        faults.record_failures(self.state, self.zone, {("d1", 5), ("d2", 5)}, "md_faulty", "new")
-        saved["drives"][1]["partitions"][0]["md_failure"] = {"zone_idx": 4, "md_uuid": "old", "reason": "md_unheld"}
-        self.assertTrue(faults.copy_verdicts(self.state, saved))
-        self.assertEqual([d["partitions"][0].get("md_failure", {}).get("md_uuid") for d in saved["drives"]],
-                         ["new", "old", None, None])
-        self.assertFalse(faults.copy_verdicts(self.state, saved))
-        saved["drives"][0]["partitions"] = []
-        with self.assertRaisesRegex(TranscendSysError, "no saved partition record"):
-            faults.copy_verdicts(self.state, saved)
-
     def test_a_partial_clear_fault_records_held_and_unheld_slices_apart(self):
         paths = [m["part_path"] for m in self.members]
         fault = KickedMemberFault("/dev/md127", frozenset(paths[1:3]), frozenset(paths[2:3]))
@@ -165,79 +152,6 @@ class LifecycleTests(Pool):
         self.assertEqual(self.state["unprotected_tails"], [{"drive_id": "d3", "part_num": 7}])
         self.assertEqual((faults.pending_zones(self.state), faults.report(self.state)), (set(), []))
         self.assertEqual(ops._quarantined_slices(self.state)[0]["reason"], "md_faulty")
-
-
-class RebuildTests(Pool):
-    """The ordinary repair of zone 4: _reprotect_one_zone with md127 as the live array."""
-
-    def rebuild(self, *, evacuated=None):
-        commands, created, saves = [], [], []
-        self.events = []
-
-        def evacuate(*_args):
-            self.events.append("evacuate")
-            if evacuated:
-                evacuated()
-
-        def stop(_path):
-            self.events.append("stop")
-            shutil.rmtree(self.roster)  # the stopped array's member states are gone
-
-        def run(argv, **_kwargs):
-            commands.append(list(argv))
-            self.events.append(argv[1])
-
-        def create(path, level, parts, **_kwargs):
-            self.events.append("create")
-            created.append((level, parts))
-            return "/dev/md113"
-        with ExitStack() as stack:
-            self.sysfs(stack)
-            for name, value in (("btrfs_device_count", lambda _mnt: 3), ("stop_md_zone", stop), ("run_cmd", run),
-                                ("evacuate_btrfs_device", evacuate), ("array_uuid", lambda *_a: "old"),
-                                ("read_md_state", lambda _path: {"present": self.roster.is_dir(), "real_dev": "/dev/md127"}),
-                                ("create_md_zone", create)):
-                stack.enter_context(mock.patch.object(ops, name, value))
-            stack.enter_context(mock.patch.object(ops.recovery_names, "begin_rebuild", return_value=None))
-            stack.enter_context(mock.patch("transcend_returning_alias.sibling_sources", return_value=[]))
-            stack.enter_context(mock.patch("transcend_returning_alias.remember_siblings"))
-            updated = ops._reprotect_one_zone(z=self.zone, state=self.state, mountpoint="/pool",
-                                              surviving_ids={"d1", "d2", "d3", "d4"},
-                                              drive_by_id={d["drive_id"]: d for d in self.state["drives"]},
-                                              save=lambda: (saves.append(1), self.events.append("save")))
-        return updated, commands, created, saves
-
-    def zeroed(self, commands):
-        return [c[-1] for c in commands if c[:2] == ["mdadm", "--zero-superblock"]]
-
-    def test_a_recorded_slice_is_cleared_with_the_old_array_but_left_out_of_the_new_one(self):
-        faults.record_failures(self.state, self.zone, {("d1", 5)}, "md_faulty", "old")
-        updated, commands, created, _ = self.rebuild()
-        paths = [m["part_path"] for m in self.members]
-        self.assertEqual(created, [("raid5", paths[1:])])
-        self.assertEqual(self.zeroed(commands), paths)
-        self.assertEqual([m["drive_id"] for m in updated["members"]], ["d2", "d3", "d4"])
-
-    def test_a_member_md_fails_during_the_evacuation_is_recorded_before_the_stop_and_left_out(self):
-        updated, commands, created, saves = self.rebuild(evacuated=lambda: self.flags(loop3p5="faulty"))
-        self.assertEqual(self.part("d3")["md_failure"], {"zone_idx": 4, "md_uuid": "old", "reason": "md_faulty"})
-        self.assertEqual((len(saves), [m["drive_id"] for m in updated["members"]]), (1, ["d1", "d2", "d4"]))
-        self.assertEqual(len(self.zeroed(commands)), 4)
-        order = [e for e in self.events if e in ("evacuate", "save", "stop", "create")]
-        self.assertEqual(order, ["evacuate", "save", "stop", "create"])
-
-    def test_a_roster_unreadable_after_the_evacuation_stops_the_repair_before_the_stop(self):
-        with self.assertRaisesRegex(TranscendSysError, "cannot read the member states"):
-            self.rebuild(evacuated=lambda: (self.roster / "dev-loop3p5").mkdir())
-        self.assertEqual([e for e in self.events if e in ("stop", "create", "--zero-superblock")], [])
-
-    def test_without_enough_members_left_the_zone_is_dropped_and_the_failed_slices_are_no_tails(self):
-        self.state["redundancy"] = "ddr"
-        faults.record_failures(self.state, self.zone, {("d1", 5), ("d2", 5)}, "md_faulty", "old")
-        updated, _, created, _ = self.rebuild()
-        self.assertIsNone(updated)
-        self.assertEqual(created, [])
-        self.assertEqual(sorted(t["drive_id"] for t in self.state["unprotected_tails"]), ["d3", "d4"])
 
 
 class RepairTests(Pool):
@@ -327,34 +241,6 @@ class RepairTests(Pool):
             ops._check_shrink_headroom(pool="trtest", state=self.state, surviving_ids={"d1", "d2", "d3", "d4"},
                                        mountpoint="/pool", margin=0.9)
         self.assertEqual(seen, [{("d2", 5)}])
-
-
-class SetRedundancyTests(Pool):
-    """set-redundancy rebuilds every zone; a verdict found during an evacuation is saved there too."""
-
-    def test_a_verdict_found_mid_conversion_is_saved_without_the_half_converted_state(self):
-        online = [ops.DriveSpec(drive_id=f"d{n}", path=f"/dev/loop{n}", size_bytes=384 << 20) for n in range(1, 5)]
-        self.state["unprotected_tails"] = [{"drive_id": "d4", "part_num": 6, "start_byte": 68 << 20, "span_bytes": 1 << 20}]
-        disk, saves = deepcopy(self.state), []
-
-        def rebuild(**kwargs):
-            faults.record_failures(kwargs["state"], kwargs["z"], {("d2", 5)}, "md_faulty", "old")
-            kwargs["save"]()
-            return kwargs["z"]
-        with ExitStack() as stack:
-            for name, value in (("pool_lock", lambda *_a: ExitStack()), ("_is_mounted", lambda _m: True),
-                                ("_load_operational_state", lambda *_a, **_k: self.state),
-                                ("btrfs_device_count", lambda _m: 3), ("_collect_drive_views", lambda _d: (online, [])),
-                                ("btrfs_usage", lambda _m: {"used_bytes": 0}), ("_reprotect_one_zone", rebuild),
-                                ("promote_upper_bands", lambda **_k: None), ("cmd_status", lambda **_k: {}),
-                                ("load_state", lambda _d, _p: deepcopy(disk)),
-                                ("save_state", lambda d, p, state: saves.append(deepcopy(state)))):
-                stack.enter_context(mock.patch.object(ops, name, value))
-            ops.cmd_set_redundancy(pool="trtest", target_redundancy="ddr", state_dir="/s", loop_only=True)
-        midway, final = saves
-        self.assertEqual((midway["redundancy"], midway["unprotected_tails"]), ("sdr", disk["unprotected_tails"]))
-        self.assertEqual(midway["drives"][1]["partitions"][0]["md_failure"]["reason"], "md_faulty")
-        self.assertEqual(final["redundancy"], "ddr")
 
 
 class StatusTests(Pool):

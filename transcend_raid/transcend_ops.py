@@ -34,12 +34,14 @@ from transcend_math import (
     usable_span,
 )
 from transcend_ops_ext import (
-    _find_drive_record, available_tail_bands, band_room, band_slices, cmd_replace_impl, promote_upper_bands,
+    _find_drive_record, available_tail_bands, band_room, band_slices, cmd_replace_impl, plan_upper_bands,
     verify_add_zones_healthy,
 )
 from transcend_ops_ext import _add_steps, _apply_replace_zones, _record_partitioned, _replacement_record, _resume_replace
 from transcend_ops_ext import array_at, fresh_md_uuid, opened_zone, plan_tail, record_phase as _phase, registered as _registered, slice_of
+import transcend_convert as convert
 import transcend_dirty_start as dirty
+import transcend_destroy as destroyer
 import transcend_half_removed as half_removed
 import transcend_late_drives as late_drives
 import transcend_member_faults as faults
@@ -134,15 +136,18 @@ def load_state(state_dir: str, pool: str) -> dict[str, Any]:
 def _load_operational_state(state_dir: str, pool: str, loop_only: bool, *, allow_removal: bool = False,
                             allow_reclaim: bool = False, allow_reprotect: bool = False,
                             read_only: bool = False, allow_replace: bool = False, allow_add: bool = False,
-                            allow_relayout: bool = False) -> dict[str, Any]:
-    """Load pool state and refresh partition/member paths from current GPT labels."""
+                            allow_relayout: bool = False, allow_conversion: bool = False, converting: bool = False) -> dict[str, Any]:
+    """Load pool state and refresh partition/member paths from current GPT labels. `converting` is set-redundancy itself:
+    it goes on with a pending conversion, with the zone rebuild that belongs to it, and with zones it was opening."""
     state = load_state(state_dir, pool)
-    if state.get(rezone.KEY) and not allow_reprotect:
+    if state.get(convert.KEY) and not (allow_conversion or converting):
+        raise TranscendSysError(convert.refusal(state))
+    if state.get(rezone.KEY) and not (allow_reprotect or (converting and state.get(convert.KEY))):
         raise TranscendSysError(rezone.REFUSAL)
     journal = replacing.pending(state)
     if journal and not {"replace": allow_replace, "add": allow_add}[replacing.kind(journal)]:
         raise TranscendSysError(replacing.refusal(state))
-    if state.get(relayout_journal.KEY) and not allow_relayout:
+    if state.get(relayout_journal.KEY) and not (allow_relayout or (converting and relayout_journal.opens_only(state))):
         raise TranscendSysError(relayout_journal.refusal(state))
     if state.get("pending_reclaim") and not allow_reclaim:
         raise TranscendSysError("pending released-slice recovery; run reprotect first")
@@ -596,17 +601,22 @@ def _pool_state(state, zones, degraded, missing, mounted):
 
 
 def _relayout_report(state: dict[str, Any], pool_state: str) -> dict[str, Any]:
-    """The splits planned for a protected pool with no split pending, and the status of a pending one."""
-    pending = state.get(relayout_journal.KEY)
+    """The splits planned for a protected pool with no split or conversion pending, and the status of a pending split."""
+    pending = state.get(relayout_journal.KEY) or state.get(convert.KEY)
     view = relayout_view(state) if pool_state == "PROTECTED" and not pending else None
     return {"relayout": view, **relayout_journal.report(state)}
+
+
+def _conversion_report(state_dir: str, state: dict[str, Any]) -> dict[str, Any]:
+    """The status fields of a pending conversion. Only then does it matter whether a command holds the pool's lock."""
+    return convert.report(state, _pool_operation_active(state_dir, state["pool"]) if state.get(convert.KEY) else None)
 
 
 def cmd_status(*, pool: str, state_dir: str, loop_only: bool) -> dict[str, Any]:
     """Inspect live TranscendRAID capacity, zone health, and survivability."""
     validate_pool_name(pool, loop_only)
     state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True, allow_reprotect=True,
-                                    read_only=True, allow_replace=True, allow_add=True, allow_relayout=True)
+                                    read_only=True, allow_replace=True, allow_add=True, allow_relayout=True, allow_conversion=True)
     mounted = _is_mounted(state["mountpoint"])
     usage = btrfs_usage(state["mountpoint"]) if mounted else {"device_size_bytes": 0, "used_bytes": 0, "free_est_bytes": 0}
     zone_views, degraded_count, missing_zones = _collect_zone_views(state["zones"], state)
@@ -641,7 +651,7 @@ def cmd_status(*, pool: str, state_dir: str, loop_only: bool) -> dict[str, Any]:
         "unprotected_tails": state["unprotected_tails"], "survivability": reprotect_check,
         "quarantined_slices": quarantined, "quarantined_bytes": sum(p["span_bytes"] for p in quarantined),
         "md_failed_slices": faults.report(state), "scrub_due": state.get("scrub_due") or [],
-        **_relayout_report(state, pool_state),
+        **_relayout_report(state, pool_state), **_conversion_report(state_dir, state),
     }
 
 
@@ -651,16 +661,6 @@ def _array_uuid_or_none(device: str) -> str | None:
         return array_uuid("--detail", device)
     except TranscendSysError:
         return None
-
-
-def _verdict_saver(state_dir: str, pool: str, state: dict[str, Any]):
-    """The save for md's verdicts found while set-redundancy rebuilds the zones: it adds them to the state on disk, and
-    does not write the half-converted state in memory, which a crash would then leave behind."""
-    def save() -> None:
-        saved = load_state(state_dir, pool)
-        if faults.copy_verdicts(state, saved):
-            save_state(state_dir, pool, saved)
-    return save
 
 
 def _record_member_faults(state, zones, save) -> None:
@@ -676,68 +676,6 @@ def _record_member_faults(state, zones, save) -> None:
                 changed = faults.record_failures(state, z, keys, "md_faulty", uuid) or changed
     if changed:
         save()
-
-
-def _reprotect_one_zone(
-    *,
-    z: dict[str, Any],
-    state: dict[str, Any],
-    mountpoint: str,
-    surviving_ids: set[str],
-    drive_by_id: dict[str, dict[str, Any]],
-    save: Any,
-) -> dict[str, Any] | None:
-    """Evacuate one degraded zone via btrfs device remove and rebuild cleanly on survivors. A slice md failed is
-    cleared with the old array but left out of the new one."""
-    if btrfs_device_count(mountpoint) < 2:
-        raise TranscendSysError(f"cannot evacuate zone z{z['zone_idx']}: btrfs pool has < 2 devices")
-    real_md = os.path.realpath(z["md_path"])
-    transition = recovery_names.begin_rebuild(state, z, real_md)
-    run_cmd(["mdadm", "--manage", real_md, "--remove", "detached"], check=False)
-    old_members = [m for m in z["members"] if m["drive_id"] in surviving_ids and not m.get("quarantined_slot")]
-    import transcend_returning_alias as returning
-    sources = returning.sibling_sources(state, z, surviving_ids, drive_by_id, real_md)
-    evacuate_btrfs_device(real_md, mountpoint)
-    # A member md failed while the zone was evacuated is recorded too, before the stop erases md's verdict.
-    _record_member_faults(state, [z], save)
-    blocked = faults.excluded(state)
-    surv_members = [m for m in old_members if (m["drive_id"], m["part_num"]) not in blocked]
-    surv_parts = [m["part_path"] for m in surv_members]
-    stop_md_zone(z["md_path"])
-    # The failed slices are cleared with the others, so that none can be assembled under the zone's name at the
-    # next boot. Results are not checked: a write error leaves only that risk, as before, and the repair goes on.
-    for member in old_members:
-        run_cmd(["mdadm", "--zero-superblock", "--force", member["part_path"]], check=False)
-    geom = select_zone_geometry(len(surv_parts), state["redundancy"])
-    if geom is None:
-        for m in surv_members:
-            for p_rec in drive_by_id[m["drive_id"]]["partitions"]:
-                if p_rec["part_num"] == m["part_num"]:
-                    p_rec["zone_idx"] = None
-            state["unprotected_tails"].append(
-                {
-                    "drive_id": m["drive_id"], "start_byte": z["start_byte"],
-                    "span_bytes": z["span_bytes"], "part_path": m["part_path"], "part_num": m["part_num"],
-                }
-            )
-        if transition:
-            recovery_names.finish_rebuild(state, z, None, transition)
-        return None
-    new_level, new_width = geom
-    new_real = create_md_zone(z["md_path"], new_level, surv_parts, use_bitmap=(z["span_bytes"] >= 32 * 1024 * 1024),
-                              md_uuid=transition["new_uuid"] if transition else None)
-    run_cmd(["wipefs", "-a", new_real])
-    run_cmd(["btrfs", "device", "add", "-f", new_real, mountpoint], timeout=operation_timeout_seconds())
-    if transition:
-        recovery_names.finish_rebuild(state, z, new_real, transition)
-    returning.remember_siblings(state, z, new_real, sources, drive_by_id)
-    return {
-        "zone_idx": z["zone_idx"], "md_path": z["md_path"], "real_dev": new_real,
-        "start_byte": z["start_byte"], "span_bytes": z["span_bytes"],
-        "raid_level": new_level, "raid_devices": new_width,
-        "usable_bytes": compute_zone_usable(z["span_bytes"], new_level, new_width),
-        "members": surv_members,
-    }
 
 
 def _check_shrink_headroom(
@@ -764,7 +702,7 @@ def _check_shrink_headroom(
         safe_reprotect_ceiling_bytes=max(0, target_plan.protected_usable_bytes - max_z),
         lost_tail_bytes=target_plan.unprotected_tail_bytes,
     )
-    blocked = {(p["drive_id"], p["part_num"]) for p in _quarantined_slices(state)} | faults.excluded(state)
+    blocked = faults.excluded(state)
     loss_view = _quarantine_bound(state, surviving_ids, loss_view, blocked)
     used = btrfs_usage(mountpoint)["used_bytes"]
     if not can_auto_reprotect(used, loss_view, margin=margin):
@@ -816,12 +754,21 @@ def _surviving_ids_and_degraded(state: dict[str, Any]) -> tuple[set[str], set[in
     return surviving_ids, degraded_idxs
 
 
+def _zone_drops_out(state: dict[str, Any], idx: int, surviving_ids: set[str]) -> bool:
+    """True when fewer surviving members remain than the pool redundancy requires."""
+    zone = next((z for z in state["zones"] if z["zone_idx"] == idx), None)
+    if zone is None:
+        return False
+    usable = sum(1 for m in zone["members"] if m["drive_id"] in surviving_ids)
+    return select_zone_geometry(usable, state["redundancy"]) is None
+
+
 def _apply_reprotect_zones(
     *, state: dict[str, Any], surviving_ids: set[str], target_idxs: set[int], mountpoint: str, save, check_headroom
 ) -> None:
-    """Reprotect target_idxs highest-index-first onto surviving_ids, one journaled and saved zone at a time."""
+    """Reprotect target_idxs onto surviving_ids, rebuilding zones before dropping-out zones and highest-index-first."""
     refused = []
-    for idx in sorted(target_idxs, reverse=True):
+    for idx in sorted(target_idxs, key=lambda z_idx: (_zone_drops_out(state, z_idx, surviving_ids), -z_idx)):
         zone = next((z for z in state["zones"] if z["zone_idx"] == idx), None)
         if zone is None:
             continue
@@ -854,7 +801,7 @@ def cmd_reprotect(
     validate_pool_name(pool, loop_only)
     with pool_lock(state_dir, pool):
         state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True,
-                                        allow_reprotect=True, allow_relayout=True)
+                                        allow_reprotect=True, allow_relayout=True, allow_conversion=True)
         mountpoint = state["mountpoint"]
         if not _is_mounted(mountpoint):
             raise TranscendSysError(f"pool {pool} must be mounted at {mountpoint} to reprotect")
@@ -867,7 +814,7 @@ def cmd_reprotect(
         def headroom():
             _check_shrink_headroom(pool=pool, state=state, surviving_ids=survivors()[0], mountpoint=mountpoint, margin=margin)
         if state.get(rezone.KEY):
-            rezone.finish(state, _drive_present, _active_md_members, save_zone, headroom)
+            rezone.finish(state, _drive_present, _active_md_members, save_zone, headroom, resumed=True)
         if state.get(relayout_journal.KEY):
             # Drives that are gone, or that md has put out of every zone, are marked first: a split is not finished
             # onto them.
@@ -878,23 +825,21 @@ def cmd_reprotect(
         if state.get("pending_remove"):
             removal.reconcile_degraded_pending_remove(state, _drive_present, _active_md_members, save)
         surviving_ids, degraded_idxs = survivors()
-        if not degraded_idxs:
-            if faults.finalize(state):
-                save()
-            return cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
+        degraded = [z for z in state["zones"] if z["zone_idx"] in degraded_idxs]
         # md's verdict on each member is saved before reclaim or a rebuild can erase it.
-        _record_member_faults(state, [z for z in state["zones"] if z["zone_idx"] in degraded_idxs], save_zone)
-        for zone in state["zones"]:
-            if zone["zone_idx"] in degraded_idxs and reclaim.prepare(state, zone, surviving_ids, _active_md_members, save):
+        _record_member_faults(state, degraded, save_zone)
+        for zone in degraded:
+            if reclaim.prepare(state, zone, surviving_ids, _active_md_members, save):
                 reclaim.finish(state, _active_md_members, save, headroom)
-        surviving_ids, degraded_idxs = survivors()
+        if degraded:
+            surviving_ids, degraded_idxs = survivors()
         if degraded_idxs:
             _check_shrink_headroom(pool=pool, state=state, surviving_ids=surviving_ids, mountpoint=mountpoint, margin=margin)
             _apply_reprotect_zones(state=state, surviving_ids=surviving_ids, target_idxs=degraded_idxs,
                                    mountpoint=mountpoint, save=save_zone, check_headroom=headroom)
-        faults.finalize(state)
-        # A status derived during this run becomes durable only for a drive that no zone lists any more.
-        save()
+        if faults.finalize(state) or degraded:
+            # A status derived during this run becomes durable only for a drive that no zone lists any more.
+            save()
     return cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
 
 
@@ -991,8 +936,10 @@ def _plan_tail_unlocks(
     new_limit: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Compute newly partnered upper zones reusing unattached GPT slices when aligned. A band is cut into no more
-    zones than its drives have free partitions, and stays unprotected when one of them has none."""
+    zones than its drives have free partitions, and stays unprotected when one of them has none. While a conversion is
+    pending no band is opened: that is done at its end, also where the new drive does not reach."""
     min_req = min_drives_for_mode(state["redundancy"])
+    converting = bool(state.get(convert.KEY))
     online = [d for d in state["drives"] if d.get("status") not in ("removed", "replaced", "failed") and _drive_present(d["path"])]
     drive_by_id = {d["drive_id"]: d for d in online}
     max_existing = max((z["start_byte"] + z["span_bytes"] for z in state["zones"]), default=GPT_HEAD_BYTES)
@@ -1006,7 +953,7 @@ def _plan_tail_unlocks(
     for index, (prev, b, partners) in enumerate(bands):
         step = b - prev
         room = band_room(bands, index, free, min_req)
-        if len(partners) >= min_req and room >= 1:
+        if len(partners) >= min_req and room >= 1 and not converting:
             existing_partners = [did for did in partners if did in drive_by_id]
             slices = (
                 band_slices(existing_partners, drive_by_id, prev, b, state["min_zone_bytes"], _subdivide_span)
@@ -1675,13 +1622,29 @@ def _repairable(st):
     return bool((st["degraded_zones"] or receipt or journal) and explained and st["mounted"])
 
 
+def _lacks_redundancy(st: dict[str, Any]) -> bool:
+    """While a conversion runs: whether a drive is gone, or a zone with data lacks a member. The zone that the conversion
+    has emptied is no such zone: its array is gone or is being built."""
+    journal = st.get(rezone.KEY) or {}
+    emptied = journal.get("zone_idx") if journal.get("phase") in ("clear", "add") else None
+    return (any(d["status"] == "missing" for d in st["drives"])
+            or any(z["degraded"] and z["zone_idx"] != emptied for z in st["zones"]))
+
+
 def cmd_monitor(*, pool: str, state_dir: str, loop_only: bool) -> dict[str, Any]:
     """Check pool health and automatically reprotect if degraded and headroom allows."""
     st = cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
+    if st.get("conversion_in_progress") and _lacks_redundancy(st):
+        # The command goes on between the read of the state and that of the arrays: only a second look counts.
+        st = cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
     if st.get("pending_replace") or st.get("pending_add") or st.get(relayout_journal.KEY):
         # Only the replace or add itself may change the zones it is moving; reprotect would refuse anyway. A pending
         # split is finished or dropped by a person: `relayout`, or `reprotect` when a drive has failed.
         st["action"] = "alert_only"
+        return st
+    if st.get("conversion_in_progress"):
+        # set-redundancy is at work and holds the pool's lock: a repair would only wait for it.
+        st["action"] = "alert_only" if _lacks_redundancy(st) else "conversion_in_progress"
         return st
     if _repairable(st):
         try:
@@ -1695,11 +1658,16 @@ def cmd_monitor(*, pool: str, state_dir: str, loop_only: bool) -> dict[str, Any]
             st["action"] = "alert_only"
             st["auto_reprotect_error"] = str(exc)
             return st
-        if not st["degraded_zones"] and not st["missing_zones"] and not st.get("pending_remove"):
+        if not (st["degraded_zones"] or st["missing_zones"] or st.get("scrub_due") or st.get("pending_remove") or st.get(convert.KEY)):
             st["action"] = "auto_reprotected"
             return st
         if st["degraded_zones"] or st["missing_zones"]:
             st["auto_reprotect_error"] = "Pool still has degraded or missing zones after reprotection"
+    return _classify_monitor_alert(st)
+
+
+def _classify_monitor_alert(st: dict[str, Any]) -> dict[str, Any]:
+    """Assign monitor action for pools that did not complete auto-reprotection."""
     if st["missing_zones"]:
         st["action"] = "alert_only"
         st["critical_missing_zones"] = st["missing_zones"]
@@ -1709,6 +1677,10 @@ def cmd_monitor(*, pool: str, state_dir: str, loop_only: bool) -> dict[str, Any]
             st["auto_reprotect_error"] = "The degraded pool must be mounted for reprotection"
     elif st.get("pending_remove"):
         st["action"] = "removal_in_progress" if st.get("removal_in_progress") else "alert_only"
+    elif st.get(convert.KEY):
+        st["action"] = "alert_only"  # only a person goes on with a conversion, or goes back
+    elif st.get("scrub_due"):
+        st["action"] = "alert_only"  # a dirty-degraded start marked zones for checksum scrub
     else:
         st["action"] = "none"
     return st
@@ -1749,35 +1721,99 @@ def cmd_relayout(*, pool: str, state_dir: str, loop_only: bool, margin: float = 
     return status
 
 
-def _convert_zones_redundancy(
-    *,
-    pool: str,
-    state: dict[str, Any],
-    online: list[DriveSpec],
-    target_redundancy: str,
-    save: Any,
-) -> None:
-    """Convert existing zones highest-index-first and promote unlocked upper bands. save persists md's verdict on a
-    member that fails while a zone is evacuated."""
+def _usable_slices(state: dict[str, Any], surviving_ids: set[str]) -> dict[int, int]:
+    """How many of its slices each zone can be built on: those on drives that are there and that are neither quarantined
+    nor failed by md."""
+    blocked = faults.excluded(state)
+    return {z["zone_idx"]: sum(m["drive_id"] in surviving_ids and (m["drive_id"], m["part_num"]) not in blocked
+                               and not m.get("quarantined_slot") for m in z["members"]) for z in state["zones"]}
+
+
+def _conversion_steps(*, pool: str, state: dict[str, Any], target: str, surviving_ids: set[str], degraded: set[int],
+                      margin: float) -> list[int]:
+    """The zones to build again for the target redundancy, in order. Refuses when the drives or the room do not suffice,
+    for the pool as it will be and at every step on the way."""
+    need = min_drives_for_mode(target)
+    if len(surviving_ids) < need:
+        raise TranscendSysError(f"cannot convert {pool} to {target}: it needs {need} drives and has {len(surviving_ids)}")
+    rows = convert.plan(state, target, _usable_slices(state, surviving_ids), degraded)
+    if not rows:
+        return []
     mountpoint = state["mountpoint"]
-    drive_by_id = {d["drive_id"]: d for d in state["drives"]}
-    surv_ids = {d.drive_id for d in online}
-    new_zones: list[dict[str, Any]] = []
-    state["redundancy"] = target_redundancy
-    state["unprotected_tails"] = []
-    for z in sorted(state["zones"], key=lambda item: item["zone_idx"], reverse=True):
-        updated = _reprotect_one_zone(
-            z=z, state=state, mountpoint=mountpoint, surviving_ids=surv_ids, drive_by_id=drive_by_id, save=save
-        )
-        if updated is not None:
-            new_zones.append(updated)
-    state["zones"] = sorted(new_zones, key=lambda item: item["zone_idx"])
-    state["unprotected_tails"] = []
-    promote_upper_bands(
-        pool=pool, state=state, online_drives=online,
-        subdivide_span_fn=_subdivide_span, ensure_tail_partition_fn=_ensure_tail_partition,
-    )
-    state["zones"] = sorted(state["zones"], key=lambda item: item["zone_idx"])
+    if btrfs_device_count(mountpoint) < 2:
+        raise TranscendSysError(f"cannot convert {pool} online: requires >= 2 btrfs zone devices")
+    try:
+        _check_shrink_headroom(pool=pool, state=dict(state, redundancy=target), surviving_ids=surviving_ids,
+                               mountpoint=mountpoint, margin=margin)
+    except TranscendSysError as error:
+        raise TranscendSysError(f"cannot convert {pool} to {target}: {error}") from error
+    used, room = btrfs_usage(mountpoint)["used_bytes"], convert.room(state, rows)
+    if used > room:
+        raise TranscendSysError(f"cannot convert {pool} to {target}: insufficient room on the way: used={used} room={room}")
+    return [zone["zone_idx"] for zone, _ in rows]
+
+
+def _conversion_stopped(state: dict[str, Any], save: Any, error: TranscendSysError) -> TranscendSysError:
+    """What to report when a conversion stops. One that has converted nothing is dropped."""
+    if not state.get(convert.KEY):
+        return error  # refused before it was recorded
+    said = str(error).removesuffix("; run reprotect again")  # this command goes on just as well
+    if convert.withdraw(state):
+        save()
+        return TranscendSysError(f"{said}; nothing was converted, and the pool stays at {state['redundancy']}")
+    return TranscendSysError(f"{said}; the conversion is pending, {convert.progress(state)}: {convert.ways_on(state)}")
+
+
+def _convert_zones(*, pool: str, state: dict[str, Any], target: str, margin: float, save: Any) -> set[str]:
+    """Start, continue or turn round the conversion, and build every zone that is left again for the target, one journaled
+    and saved zone at a time, until all are whole and have its redundancy. Returns the drives that are there."""
+    def steps() -> tuple[set[str], list[int]]:
+        """The drives and the arrays as they are now. What md has failed is saved at once: a reboot would lose it."""
+        surviving_ids, degraded = save.observe(_surviving_ids_and_degraded)
+        _record_member_faults(state, [z for z in state["zones"] if z["zone_idx"] in degraded], save)
+        return surviving_ids, _conversion_steps(pool=pool, state=state, target=target, surviving_ids=surviving_ids,
+                                                degraded=degraded, margin=margin)
+
+    def repair_headroom() -> None:
+        _check_shrink_headroom(pool=pool, state=state, surviving_ids=save.observe(_surviving_ids_and_degraded)[0],
+                               mountpoint=state["mountpoint"], margin=margin)
+
+    pending = state.get(convert.KEY)
+    if pending and pending["target"] != target:
+        convert.begin(state, target)
+        save()
+    if state.get(rezone.KEY):
+        rezone.finish(state, _drive_present, _active_md_members, save, repair_headroom, resumed=True)
+    # One pass builds every zone. Another follows when a zone has lost a slice on the way: that one is built again, or, with
+    # too few slices left for the target, leaves the pool. No zone can lose more slices than the pool has drives.
+    for _ in range(len(state["drives"]) + 2):
+        surviving_ids, todo = steps()
+        if not state.get(convert.KEY):
+            rebuild_alias.require_own_names(state["zones"])
+            convert.begin(state, target)
+            save()
+        if not todo:
+            return surviving_ids
+        for idx in todo:
+            zone = next(z for z in state["zones"] if z["zone_idx"] == idx)
+            rezone.begin(state, zone, surviving_ids, _active_md_members, save, target)
+            rezone.finish(state, _drive_present, _active_md_members, save, steps)
+    raise TranscendSysError(f"the zones of {pool} keep losing members; inspect its drives")
+
+
+def _plan_upper_zones(state: dict[str, Any], surviving_ids: set[str]) -> None:
+    """Record new zones above the highest one where the pool's redundancy can protect them now."""
+    online = [DriveSpec(d["drive_id"], d["path"], d["size_bytes"], d.get("serial", "")) for d in state["drives"]
+              if d["drive_id"] in surviving_ids]
+    relayout_run.open_zones(state, plan_upper_bands(state, online, _subdivide_span))
+
+
+def _open_upper_zones(state: dict[str, Any], save: Any) -> None:
+    """Build the recorded new zones, if there are any. Drives that are gone, or that md has put out of every zone, are
+    marked first: no zone is opened on them."""
+    if state.get(relayout_journal.KEY):
+        save.observe(_surviving_ids_and_degraded)
+        relayout_run.run(state, _relayout_helpers(), save.plain)
 
 
 def cmd_set_redundancy(
@@ -1788,30 +1824,26 @@ def cmd_set_redundancy(
     loop_only: bool,
     margin: float = DEFAULT_REBUILD_MARGIN,
 ) -> dict[str, Any]:
-    """Convert pool zones online between SDR and DDR when drives & headroom permit."""
+    """Convert pool zones online between SDR and DDR when drives & headroom permit. Running it again after an interruption
+    goes on where it stopped; running it with the other redundancy goes back."""
     validate_pool_name(pool, loop_only)
-    min_req = min_drives_for_mode(target_redundancy)
     with pool_lock(state_dir, pool):
-        state = _load_operational_state(state_dir, pool, loop_only)
-        if state["redundancy"] == target_redundancy:
-            return cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
-        mountpoint = state["mountpoint"]
-        if not _is_mounted(mountpoint):
+        state = _load_operational_state(state_dir, pool, loop_only, converting=True)
+        wanted = bool(state.get(convert.KEY)) or state["redundancy"] != target_redundancy
+        if (wanted or state.get(relayout_journal.KEY)) and not _is_mounted(state["mountpoint"]):
             raise TranscendSysError(f"pool {pool} must be mounted to convert redundancy")
-        if btrfs_device_count(mountpoint) < 2:
-            raise TranscendSysError(f"cannot convert {pool} online: requires >= 2 btrfs zone devices")
-        online, _ = _collect_drive_views(state["drives"])
-        if len(online) < min_req:
-            raise TranscendSysError(f"need >= {min_req} online drives for {target_redundancy}")
-        hyp = plan_zones(online, target_redundancy, state["min_zone_bytes"])
-        max_z = max((z.usable_bytes for z in hyp.zones), default=0)
-        used = btrfs_usage(mountpoint)["used_bytes"]
-        if used > int((hyp.protected_usable_bytes - max_z) * margin):
-            raise TranscendSysError(f"insufficient headroom for {target_redundancy} conversion")
-        rebuild_alias.require_own_names(state["zones"])
-        _convert_zones_redundancy(pool=pool, state=state, online=online, target_redundancy=target_redundancy,
-                                  save=_verdict_saver(state_dir, pool, state))
-        save_state(state_dir, pool, state)
+        save = rezone.journal_saver(state, lambda: save_state(state_dir, pool, state))
+        _open_upper_zones(state, save)  # those that an interrupted run has left
+        if wanted:
+            try:
+                surviving_ids = _convert_zones(pool=pool, state=state, target=target_redundancy, margin=margin, save=save)
+            except TranscendSysError as error:
+                raise _conversion_stopped(state, save, error) from error
+            faults.finalize(state)
+            convert.commit(state, target_redundancy)
+            _plan_upper_zones(state, surviving_ids)
+            save.plain()
+            _open_upper_zones(state, save)
     return cmd_status(pool=pool, state_dir=state_dir, loop_only=loop_only)
 
 
@@ -1828,7 +1860,7 @@ def cmd_replace(
     helpers = {
         "pool_lock": pool_lock, "save_state": save_state,
         "load_state": lambda sd, p: _load_operational_state(sd, p, loop_only, allow_removal=True, allow_reclaim=True,
-                                                             allow_replace=True),
+                                                             allow_replace=True, allow_conversion=True),
         "reconcile_pending_remove": removal.reconcile_degraded_pending_remove,
         "is_mounted": _is_mounted, "drive_present": _drive_present, "next_drive_id": _next_drive_id,
         "plan_tail_unlocks": _plan_tail_unlocks, "active_md_members": _active_md_members, "read_md_state": read_md_state,
@@ -1839,3 +1871,16 @@ def cmd_replace(
         pool=pool, old_target=old_target, new_device=new_device,
         state_dir=state_dir, loop_only=loop_only, force_wipe=force_wipe, helpers=helpers,
     )
+
+
+def cmd_destroy(*, pool: str, state_dir: str, loop_only: bool, confirm: bool) -> dict[str, Any]:
+    """Unmount a pool, stop its zone arrays, release verified owned partitions, and remove its state."""
+    validate_pool_name(pool, loop_only)
+    helpers = {
+        "pool_lock": pool_lock,
+        "load_state": load_state,
+        "refresh_device_paths": lambda st: refresh_device_paths(st, loop_only),
+        "is_mounted": _is_mounted,
+        "drive_present": _drive_present,
+    }
+    return destroyer.destroy_pool(pool=pool, state_dir=state_dir, confirm=confirm, helpers=helpers)

@@ -78,11 +78,12 @@ def begin(state, zone, drive_id, old_uuid):
     return pending
 
 
-def _rebuilt_for_members(state, zone, member_ids):
-    """Build target zone for an explicit survivor subset using refreshed member paths."""
+def _rebuilt_for_members(state, zone, member_ids, geometry=None):
+    """Build target zone for an explicit survivor subset using refreshed member paths. geometry is the level and the width
+    that a journal recorded with the array; without them the pool's redundancy decides."""
     allowed = set(member_ids)
     survivors = [m for m in zone["members"] if m["drive_id"] in allowed]
-    geom = select_zone_geometry(len(survivors), state["redundancy"])
+    geom = geometry or select_zone_geometry(len(survivors), state["redundancy"])
     if not geom or len(survivors) != len(allowed):
         return None
     level, width = geom
@@ -254,7 +255,7 @@ def process_zone(state, zone, active_members, save):
 def _pending_boot_target(state, zone, parts, pending):
     """Select (zone, candidate_parts, expected_md_uuid) for cold-boot assembly, or None."""
     if pending.get("recovery_uuid") and pending.get("recovery_member_ids"):
-        target = _rebuilt_for_members(state, zone, pending["recovery_member_ids"])
+        target = _rebuilt_for_members(state, zone, pending["recovery_member_ids"], pending.get("recovery_geometry"))
         if target is None:
             return None
         if pending.get("attached_recovery_fault") and pending.get("phase") == "clear":

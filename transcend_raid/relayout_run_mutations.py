@@ -144,10 +144,8 @@ RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
      '    if journal["phase"] == "planned" and zone_registered(state, journal, helpers):\n        cancel(state, save)\n        return',
      '    if False:\n        cancel(state, save)\n        return', True),
     ("reprotect_may_load_a_pending_split", OPS,
-     '        state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True,\n'
-     '                                        allow_reprotect=True, allow_relayout=True)',
-     '        state = _load_operational_state(state_dir, pool, loop_only, allow_removal=True, allow_reclaim=True,\n'
-     '                                        allow_reprotect=True)', True),
+     '                                        allow_reprotect=True, allow_relayout=True, allow_conversion=True)',
+     '                                        allow_reprotect=True, allow_conversion=True)', True),
     ("reprotect_settles_a_pending_split", OPS,
      '            relayout_run.settle(state, _relayout_helpers(), save)', '            pass', True),
     ("reprotect_marks_lost_drives_before_it_settles", OPS,
@@ -155,7 +153,7 @@ RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
      '            relayout_run.settle(', True),
     # The gates and the reports.
     ("other_commands_wait_for_a_split", OPS,
-     '    if state.get(relayout_journal.KEY) and not allow_relayout:', '    if False:', True),
+     '    if state.get(relayout_journal.KEY) and not (allow_relayout or (converting and relayout_journal.opens_only(state))):', '    if False:', True),
     ("free_partitions_are_not_accounted_during_a_split", "transcend_remove_resume.py",
      '    if state.get("pending_relayout"):', '    if False:', True),
     ("status_plans_no_split_while_one_is_pending", OPS, STATUS_VIEW,

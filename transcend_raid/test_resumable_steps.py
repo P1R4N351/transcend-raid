@@ -780,7 +780,11 @@ class ReshapeHelperTests(unittest.TestCase):
         return md
 
     def window(self, md):
-        return tuple(int(open(os.path.join(md, n), encoding="utf-8").read()) for n in ("suspend_lo", "suspend_hi"))
+        vals = []
+        for n in ("suspend_lo", "suspend_hi"):
+            with open(os.path.join(md, n), encoding="utf-8") as fh:
+                vals.append(int(fh.read()))
+        return tuple(vals)
 
     def test_a_window_is_cleared_only_once_its_reshape_has_finished(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(system, "MD_SYSFS", system.Path(tmp)):
@@ -848,7 +852,8 @@ class ReshapeHelperTests(unittest.TestCase):
             log = os.path.join(tmp, "grow.log")
             proc = system.run_cmd([sys.executable, "-c", probe], log_path=log, check=False)
             self.assertEqual((proc.returncode, proc.stdout.strip()), (3, "own session"))
-            self.assertEqual(open(log, encoding="utf-8").read().strip(), "own session")
+            with open(log, encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "own session")
             with self.assertRaisesRegex(TranscendSysError, "own session"):
                 system.run_cmd([sys.executable, "-c", probe], log_path=log)
 

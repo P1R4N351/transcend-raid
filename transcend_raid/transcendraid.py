@@ -11,6 +11,7 @@ from transcend_math import DEFAULT_MIN_ZONE_BYTES, DEFAULT_REBUILD_MARGIN
 from transcend_ops import (
     DEFAULT_STATE_DIR,
     cmd_add,
+    cmd_destroy,
     cmd_assemble,
     cmd_init,
     cmd_monitor,
@@ -101,6 +102,8 @@ def _print_status(data: dict[str, Any]) -> None:
         print(f"  {data['replace_status']}")
     if data.get("relayout_status"):
         print(f"  {data['relayout_status']}")
+    if data.get("conversion_status"):
+        print(f"  {data['conversion_status']}")
     if data.get("scrub_due"):
         print(f"  run scrub: zones {', '.join(str(idx) for idx in data['scrub_due'])} were being written to when the power failed "
               "while they lacked a drive")
@@ -132,7 +135,7 @@ def _add_drive_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParse
     sp_rep.add_argument("--new", required=True, help="Replacement device path")
     sp_rep.add_argument("--force-wipe", action="store_true")
 
-    sp_sr = sub.add_parser("set-redundancy", help="Convert pool online between SDR and DDR")
+    sp_sr = sub.add_parser("set-redundancy", help="Convert pool online between SDR and DDR, or finish or undo a conversion that was interrupted")
     sp_sr.add_argument("--pool", required=True)
     sp_sr.add_argument("--redundancy", choices=["sdr", "ddr"], required=True)
     sp_sr.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
@@ -168,6 +171,10 @@ def _build_parser() -> argparse.ArgumentParser:
                             "drive was in service then; blocks that were being written may be damaged")
         if name in ("reprotect", "relayout"):
             sp.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
+
+    sp_rm_pool = sub.add_parser("destroy", help="Unmount, stop arrays, release verified partitions, and delete pool state")
+    sp_rm_pool.add_argument("--pool", required=True)
+    sp_rm_pool.add_argument("--yes", action="store_true", help="Confirm permanent removal of the pool")
 
     _add_drive_subparsers(sub)
     return p
@@ -206,6 +213,8 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return cmd_replace(pool=args.pool, old_target=args.old, new_device=args.new, state_dir=args.state_dir, loop_only=args.loop_only, force_wipe=args.force_wipe)
     if args.cmd == "set-redundancy":
         return cmd_set_redundancy(pool=args.pool, target_redundancy=args.redundancy, state_dir=args.state_dir, loop_only=args.loop_only, margin=args.margin)
+    if args.cmd == "destroy":
+        return cmd_destroy(pool=args.pool, state_dir=args.state_dir, loop_only=args.loop_only, confirm=args.yes)
     raise TranscendSysError(f"unknown command: {args.cmd}")
 
 

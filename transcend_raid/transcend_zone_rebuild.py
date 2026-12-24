@@ -10,6 +10,11 @@ Phases:
             array is built under a recorded identity (recovery_uuid, recovery_member_ids).
   add       the recovery array is complete and may be registered in the filesystem.
 
+redundancy and slices are there when the journal belongs to a conversion (transcend_convert). On that many slices, all that
+it had at the start, the zone is built for that redundancy. Once it has lost one, the pool's redundancy decides, as in
+every repair. Until the zone has been emptied an interrupted run leaves it as it is: whoever runs next decides again what it
+needs. recovery_geometry is the level and the width that go with recovery_uuid.
+
 retiring maps the zone's lost members to the status this run derived for their drives (removed, failed).
 Saves of the journal keep the statuses the state file had; the commit of the zone that was a drive's last
 writes its retirement, so that a killed run cannot lose it and a refused zone cannot make it durable.
@@ -25,7 +30,7 @@ that step, a fault of the host is the likelier cause and nothing is counted. awa
 no remaining slice of the zone was attached at all (every one of them absent at the attach step); on the
 AWAY_RUNS-th they are left out, because the zone holds no data and its journal holds up the repair of every other
 zone. A zone that no array can be built on any more is dropped without waiting for probes at all.
-superseded lists the UUIDs of recovery arrays that were given up for one with other members. joined maps a roster
+superseded lists the UUIDs of recovery arrays that were given up for one with other members or of another level. joined maps a roster
 drive to the recovery array this journal last built on its slice: a slice that is left out and cannot be read at
 the commit is recorded with the metadata it may still carry.
 
@@ -279,16 +284,16 @@ def _identify(state, zone, uuid, surviving_ids, kicked=frozenset()):
     return parts, paths
 
 
-def begin(state, zone, surviving_ids, active_fn, save):
-    """Persist the degraded zone's identities. Every refusal here leaves the pool as it was."""
+def begin(state, zone, surviving_ids, active_fn, save, redundancy=None):
+    """Persist the identities of a zone that is built again: a degraded one or, with redundancy, one that a conversion
+    builds for that. Every refusal here leaves the pool as it was."""
     if any(state.get(key) for key in (KEY, "pending_remove", "pending_reclaim", "pending_relayout", "pending_add", "pending_replace")):
         raise TranscendSysError("another zone transaction is pending; run reprotect to finish it first")
     if _parked(zone["md_path"]):
         raise TranscendSysError(_displaced(zone["md_path"]))
     live = read_md_state(zone["md_path"])
     if not live["present"]:
-        raise TranscendSysError(
-            f"zone {zone['md_path']} has no array and no reprotect journal; inspect its slices before repairing")
+        raise TranscendSysError(f"zone {zone['md_path']} has no array and no reprotect journal; inspect its slices before repairing")
     uuid = removal.array_uuid("--detail", live["real_dev"])
     if (live["level"], live["raid_disks"]) != (zone["raid_level"], zone["raid_devices"]):
         raise TranscendSysError(f"live geometry of {zone['md_path']} ({live['level']}, {live['raid_disks']} devices) differs from "
@@ -304,18 +309,18 @@ def begin(state, zone, surviving_ids, active_fn, save):
         raise TranscendSysError(f"active members of {zone['md_path']} are not its surviving slices ({others}); remove the "
                                 "others from the array with mdadm --manage --fail and --remove, or detach their drives, "
                                 "then run reprotect again")
-    status = {d["drive_id"]: d.get("status") for d in state["drives"]}
+    status = loaded_statuses(state)
     retiring = {m["drive_id"]: status[m["drive_id"]] for m in zone["members"] if m["drive_id"] not in parts
                 and not m.get("quarantined_slot") and status.get(m["drive_id"]) in ("removed", "failed")}
     journal = {"zone_idx": zone["zone_idx"], "uuid": uuid, "phase": "evacuate", "parts": parts, "roster": sorted(parts),
-               "retiring": retiring}
+               "retiring": retiring, **({"redundancy": redundancy, "slices": len(set(parts) - set(kicked))} if redundancy else {})}
     _leave_out(journal, kicked)
     removal._normalize_pending_metadata(state, zone, journal, lambda: None)
     if _balance_paused(state, journal):
         raise TranscendSysError(PAUSED)
     removal._verify_recovery_fs_idle(state, journal)
     if not removal._membership(state, zone, journal):
-        raise TranscendSysError(f"degraded zone {zone['md_path']} is not registered in the filesystem")
+        raise TranscendSysError(f"zone {zone['md_path']} is not registered in the filesystem")
     state["btrfs_uuid"] = journal["fsid"]
     _take_names(state, zone, journal, live["real_dev"])
     state[KEY] = journal
@@ -456,6 +461,13 @@ def _whole_again(zone, journal, live, active_fn):
             and active_fn(live["real_dev"], strict=True) == paths)
 
 
+def _spared(zone, journal, live, active_fn, resumed):
+    """Whether the zone can keep the array that the filesystem still uses. A degraded zone can once it is whole again. One
+    that a conversion was about to empty can when that run was interrupted: the caller decides again, with the drives that
+    are there now and with the redundancy that is wanted now."""
+    return resumed if journal.get("redundancy") else _whole_again(zone, journal, live, active_fn)
+
+
 def _journaled(zone, journal):
     """The registered original array, read at the zone's name; refuses anything else."""
     live = read_md_state(zone["md_path"])
@@ -464,14 +476,14 @@ def _journaled(zone, journal):
     return live
 
 
-def _evacuate(state, zone, journal, save, check_headroom, active_fn):
+def _evacuate(state, zone, journal, save, check_headroom, active_fn, resumed):
     """Phase evacuate: move the data off the original array, prove it, then narrow the record to the roster.
-    Returns the narrowed zone, or None when the journal was withdrawn because the zone is whole again."""
+    Returns the narrowed zone, or None when the journal was withdrawn because the zone keeps its array."""
     if _registered(state, zone, journal):
         live = _journaled(zone, journal)
-        if _whole_again(zone, journal, live, active_fn) and _removal_running(journal, "") is None:
+        if _spared(zone, journal, live, active_fn, resumed) and _removal_running(journal, "") is None:
             # Read again once nothing runs: a removal that ended in between has taken the array out.
-            if _registered(state, zone, journal) and _whole_again(zone, journal, _journaled(zone, journal), active_fn):
+            if _registered(state, zone, journal) and _spared(zone, journal, _journaled(zone, journal), active_fn, resumed):
                 del state[KEY]
                 save()
                 return None
@@ -910,13 +922,28 @@ def _residue(journal, path):
     return sign if sign in _allowed(journal) else None
 
 
+def _geometry(state, journal, count):
+    """The level and the width for the zone on count slices, or None. A conversion builds for the redundancy that it names
+    on all the slices that it began with. Once one is lost, the pool's redundancy decides. That is single redundancy then,
+    which has the same room on one slice fewer, and no zone is given up while the pool can still use it. The conversion
+    comes back to such a zone."""
+    whole = count == journal.get("slices")
+    return select_zone_geometry(count, journal["redundancy"] if whole else state["redundancy"])
+
+
+def _outdated(state, journal, target):
+    """Whether the zone would be built with another level or width now than the recorded array has: the conversion that
+    it was built for has turned round since."""
+    return (target["raid_level"], target["raid_devices"]) != _geometry(state, journal, len(target["members"]))
+
+
 def _checkpoint(state, zone, journal):
     """The recorded recovery array as a zone record, or None before the checkpoint exists. Member paths are read
     from the labels where they resolve: a drive that a load could not place, and that is back, has its node again."""
     ids = journal.get("recovery_member_ids") or []
     if not journal.get("recovery_uuid") or not ids or len(set(ids)) != len(ids):
         return None
-    target = removal._rebuilt_for_members(state, zone, ids)
+    target = removal._rebuilt_for_members(state, zone, ids, journal.get("recovery_geometry"))
     if target is None:
         return None
     return dict(target, members=[dict(m, part_path=_label(state, m) or m["part_path"]) for m in target["members"]])
@@ -939,7 +966,8 @@ def _resume_build(state, zone, journal, signs, active_fn, save):
     member that md has already failed is left out before the wait, since the build cannot end with it.
     """
     target = _checkpoint(state, zone, journal)
-    if target is None or any(signs.get(m["drive_id"]) != journal["recovery_uuid"] for m in target["members"]):
+    if (target is None or _outdated(state, journal, target)
+            or any(signs.get(m["drive_id"]) != journal["recovery_uuid"] for m in target["members"])):
         return False
     live = read_md_state(zone["md_path"])
     if not live["present"]:
@@ -1036,9 +1064,11 @@ def _pinned(members):
 
 def _create(state, zone, journal, members, geometry, active_fn, save):
     """Record the recovery array's identity, build it on blank slices and require a complete result."""
-    if journal.get("recovery_uuid") and journal.get("recovery_member_ids") != [m["drive_id"] for m in members]:
-        # Other members get another UUID: a slice that kept the earlier one must never match the new array.
+    planned = [[m["drive_id"] for m in members], list(geometry)]
+    if journal.get("recovery_uuid") and [journal.get("recovery_member_ids"), journal.get("recovery_geometry", planned[1])] != planned:
+        # Other members or another level get another UUID: a slice that kept the earlier one must never match the new array.
         journal.setdefault("superseded", []).append(journal.pop("recovery_uuid"))
+    journal["recovery_geometry"] = planned[1]
 
     def checkpoint():
         # Saved with the UUID, before md writes it on them: a member left out later may still carry it.
@@ -1068,7 +1098,7 @@ def _create(state, zone, journal, members, geometry, active_fn, save):
 def _unbuildable(state, zone, journal):
     """Whether no array can be built on the roster slices that are not left out, whatever the probes find."""
     left = [m for m in _roster(zone, journal) if m["drive_id"] not in (journal.get("excluded") or {})]
-    return select_zone_geometry(len(left), state["redundancy"]) is None
+    return _geometry(state, journal, len(left)) is None
 
 
 def _drop(state, zone, journal, drive_present_fn, save):
@@ -1108,7 +1138,7 @@ def _rebuild(state, zone, journal, active_fn, save, drive_present_fn):
             _exclude(zone, journal, found, save, passed)
         # Old metadata of this journal on roster slices the zone will not use can take its name at a boot.
         _sweep(state, zone, journal, {m["drive_id"] for m in members})
-        geometry = select_zone_geometry(len(members), state["redundancy"])
+        geometry = _geometry(state, journal, len(members))
         # _unbuildable passed on these slices, and every one of them answered, or the run stopped above.
         assert geometry is not None, f"zone {zone['zone_idx']}: no geometry for {len(members)} usable slices"
         _create(state, zone, journal, members, geometry, active_fn, save)
@@ -1121,15 +1151,15 @@ def _rebuild(state, zone, journal, active_fn, save, drive_present_fn):
 
 def _ready(state, zone, journal, active_fn):
     """Phase add without registration: the recovery array must still be the complete one that was verified. A
-    check, repair or resync that md runs on it meanwhile is waited for, and a read that fails stops the run for
-    the next one to ask again: only an array that changed is built anew."""
+    check, repair or resync that md runs on it meanwhile is waited for, and so is one that md owes it: an array
+    that a boot left read-only says idle and begins at its first write, which would be the registration. A read
+    that fails stops the run for the next one to ask again: only an array that changed is built anew."""
     target = _checkpoint(state, zone, journal)
-    if target is None or _parked(zone["md_path"]):
+    if target is None or _outdated(state, journal, target) or _parked(zone["md_path"]):
         return False
     live = read_md_state(zone["md_path"])
-    if (live["present"] and live["sync_action"] != "idle"
-            and removal.array_uuid("--detail", live["real_dev"]) == journal["recovery_uuid"]):
-        wait_md_idle(live["real_dev"])
+    if live["present"] and removal.array_uuid("--detail", live["real_dev"]) == journal["recovery_uuid"]:
+        wait_md_idle(live["real_dev"])  # it wakes the array first; no boot does that for an array outside the filesystem
         live = read_md_state(zone["md_path"])
     return _complete(journal, target, live, active_fn)
 
@@ -1256,8 +1286,9 @@ def _give_up_claims(state, zone, journal, kept, quarantined, residue):
                                                   "part_num": part["part_num"]}
 
 
-def finish(state, drive_present_fn, active_fn, save, check_headroom):
-    """Carry the journaled zone through evacuation, rebuild and registration, then commit it."""
+def finish(state, drive_present_fn, active_fn, save, check_headroom, resumed=False):
+    """Carry the journaled zone through evacuation, rebuild and registration, then commit it. resumed: an earlier run was
+    interrupted. A conversion's zone that still holds its data is then let go, and its journal withdrawn."""
     journal = state[KEY]
     zone = next((z for z in state["zones"] if z["zone_idx"] == journal.get("zone_idx")), None)
     if zone is None or journal.get("phase") not in PHASES:
@@ -1266,7 +1297,7 @@ def finish(state, drive_present_fn, active_fn, save, check_headroom):
         raise TranscendSysError(PAUSED)
     removal._verify_recovery_fs_idle(state, journal)
     if journal["phase"] == "evacuate":
-        zone = _evacuate(state, zone, journal, save, check_headroom, active_fn)
+        zone = _evacuate(state, zone, journal, save, check_headroom, active_fn, resumed)
         if zone is None:
             return
     if (journal["phase"] == "add" and not _registered(state, zone, journal)

@@ -251,7 +251,11 @@ class TranscendOpsTests(unittest.TestCase):
         self.assertFalse(any(c[:3] == ["btrfs", "device", "scan"] for c in cmds))
         m_save.assert_not_called()
         with mock.patch("transcend_ops.pool_lock"),              mock.patch("transcend_ops.load_state", return_value=state),              mock.patch("transcend_ops._is_mounted", return_value=True),              mock.patch("transcend_ops.btrfs_device_count", return_value=1):
-            with self.assertRaisesRegex(TranscendSysError, ">= 2 btrfs"):
+            state["drives"] = [{"drive_id": f"d{n}", "path": f"/dev/loop{n}", "size_bytes": GIB, "partitions": []} for n in range(3)]
+            state["zones"] = [{"zone_idx": 0, "md_path": "/dev/md/trtest_a_z0", "raid_level": "raid5", "raid_devices": 3, "span_bytes": 64 * MIB,
+                               "usable_bytes": 120 * MIB, "members": []}]
+            with mock.patch("transcend_ops._surviving_ids_and_degraded", return_value=({"d0", "d1", "d2"}, set())), \
+                 self.assertRaisesRegex(TranscendSysError, ">= 2 btrfs"):
                 cmd_set_redundancy(pool="trtest_a", target_redundancy="ddr", state_dir="/tmp", loop_only=True)
 
     def test_widen_uses_devid_resize_and_single_zone_grow(self) -> None:

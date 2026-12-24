@@ -148,6 +148,12 @@ def select_zone_geometry(member_count: int, redundancy: str) -> tuple[str, int] 
     raise ValueError(f"unsupported redundancy mode: {redundancy}")
 
 
+def zone_redundancy(raid_level: str, raid_devices: int) -> str:
+    """The redundancy mode that an array of this level and width belongs to. No array has the geometry of both."""
+    assert raid_devices >= 2, "an array of a zone has two members at least"
+    return "ddr" if select_zone_geometry(raid_devices, "ddr") == (raid_level, raid_devices) else "sdr"
+
+
 def compute_zone_usable(span_bytes: int, raid_level: str, raid_devices: int) -> int:
     """Estimate usable payload bytes for one mdadm zone after metadata reserve."""
     if span_bytes <= MD_SUPER_RESERVE_BYTES:

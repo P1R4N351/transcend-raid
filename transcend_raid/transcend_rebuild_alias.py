@@ -290,7 +290,7 @@ def _blank_rebuild_evidence(state, zone, pending):
                 or any(removal._checked_members(state, zone, pending).values())):
             raise TranscendSysError("cannot prove blank planned rebuild members")
         return zone["members"], pending["new_uuid"]
-    target = removal._rebuilt_for_members(state, zone, ids)
+    target = removal._rebuilt_for_members(state, zone, ids, pending.get("recovery_geometry"))
     if (not target or len(set(ids)) != len(ids) or not recovery
             or pending.get("new_uuid") == pending["uuid"] or recovery in (pending["uuid"], pending.get("new_uuid"))
             or pending.get("phase") not in ("evacuate", "clear", "rebuild", "add")):

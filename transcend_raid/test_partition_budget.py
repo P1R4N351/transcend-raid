@@ -288,44 +288,31 @@ class AddSlotTests(unittest.TestCase):
 
 class PromotionSlotTests(unittest.TestCase):
     def promote(self, held):
+        """The zones that a change to single redundancy opens on two 40 TB drives, one of which holds `held` partitions."""
         assert 0 <= held <= tm.MAX_PARTITIONS, "a drive holds at most a GPT's worth of partitions"
-        state = {"pool": "trtest", "redundancy": "sdr", "mountpoint": "/mnt/test", "unprotected_tails": [],
-                 "min_zone_bytes": tm.DEFAULT_MIN_ZONE_BYTES, "zones": [],
+        state = {"pool": "trtest", "redundancy": "sdr", "min_zone_bytes": tm.DEFAULT_MIN_ZONE_BYTES, "zones": [],
                  "drives": [{"drive_id": did, "path": f"/dev/{did}", "partitions": []} for did in ("d0", "d1")]}
         pad(state["drives"][0], held)
         drives = [SimpleNamespace(drive_id=did, size_bytes=exact_gb(40000)) for did in ("d0", "d1")]
-
-        def ensure(drive, start, span, _pool):
-            number = len(drive["partitions"]) + 1
-            drive["partitions"].append({"part_num": number, "part_path": f"{drive['path']}p{number}", "start_byte": start,
-                                        "span_bytes": span, "zone_idx": None})
-            return f"{drive['path']}p{number}", number
-
-        with mock.patch.object(ext, "create_md_zone", return_value="/dev/md/new"), mock.patch.object(ext, "run_cmd"):
-            ext.promote_upper_bands(pool="trtest", state=state, online_drives=drives,
-                                    subdivide_span_fn=ops._subdivide_span, ensure_tail_partition_fn=ensure)
-        assert all(z["raid_level"] == "raid1" and z["raid_devices"] == 2 for z in state["zones"]), "two drives make mirrors"
-        return state
+        pieces = ext.plan_upper_bands(state, drives, ops._subdivide_span)
+        assert all(sorted(p["slots"]) == p["member_ids"] == ["d0", "d1"] for p in pieces), "each zone is on both drives"
+        return pieces
 
     def test_a_promotion_cuts_a_band_into_no_more_zones_than_its_drives_have_free_partitions(self):
-        band = tm.usable_span(exact_gb(40000))
-        for held, most in ((0, None), (120, 8)):
-            state = self.promote(held)
+        for held, most in ((0, None), (120, 8), (126, 2), (127, 1)):
+            pieces = self.promote(held)
             with self.subTest(held=held):
                 if most is None:
-                    self.assertGreater(len(state["zones"]), 8)
+                    self.assertGreater(len(pieces), 8)
                 else:
-                    self.assertLessEqual(len(state["zones"]), most)
-                self.assertEqual(sum(z["span_bytes"] for z in state["zones"]), band)
-                self.assertLessEqual(len(state["drives"][0]["partitions"]), tm.MAX_PARTITIONS)
-                self.assertEqual(state["unprotected_tails"], [])
+                    self.assertTrue(1 <= len(pieces) <= most)
+                self.assertEqual(sum(p["span_bytes"] for p in pieces), tm.usable_span(exact_gb(40000)))
+                numbers = [p["slots"]["d0"]["part_num"] for p in pieces]
+                self.assertEqual(numbers, list(range(held + 1, held + 1 + len(pieces))))
+                self.assertLessEqual(numbers[-1], tm.MAX_PARTITIONS)
 
     def test_a_promotion_leaves_a_band_unprotected_without_a_free_partition(self):
-        state = self.promote(tm.MAX_PARTITIONS)
-        band = tm.usable_span(exact_gb(40000))
-        self.assertEqual(state["zones"], [])
-        self.assertEqual(sorted((t["drive_id"], t["start_byte"], t["span_bytes"]) for t in state["unprotected_tails"]),
-                         [("d0", tm.GPT_HEAD_BYTES, band), ("d1", tm.GPT_HEAD_BYTES, band)])
+        self.assertEqual(self.promote(tm.MAX_PARTITIONS), [])
 
 
 if __name__ == "__main__":

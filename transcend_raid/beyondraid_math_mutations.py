@@ -63,7 +63,7 @@ BEYONDRAID_MATH_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
     ("add_cuts_a_band_to_its_free_partitions", "transcend_ops.py",
      '            if len(slices) > room:\n                slices = _subdivide_span(prev, step, state["min_zone_bytes"], room)\n', '', True),
     ("add_leaves_a_band_alone_without_a_free_partition", "transcend_ops.py",
-     'if len(partners) >= min_req and room >= 1:', 'if len(partners) >= min_req and room >= 0:', True),
+     'if len(partners) >= min_req and room >= 1 and not converting:', 'if len(partners) >= min_req and room >= 0 and not converting:', True),
     ("add_counts_the_zones_the_new_drive_covers", "transcend_ops.py",
      'free[new_drive_id] = MAX_PARTITIONS - sum(1 for z in state["zones"] if z["start_byte"] + z["span_bytes"] <= new_limit)',
      'free[new_drive_id] = MAX_PARTITIONS', True),

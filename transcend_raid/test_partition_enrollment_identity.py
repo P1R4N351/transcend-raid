@@ -21,7 +21,7 @@ class EnrollmentIdentityTests(TestCase):
         self.stack.enter_context(patch.object(tsys.os.path, "exists", return_value=True))
         self.state = {"pool": "trtest", "redundancy": "sdr", "mountpoint": "/test",
                       "drives": [{"drive_id": "d0", "path": "/dev/loop0", "partitions": []}],
-                      "zones": [{"zone_idx": 0, "start_byte": 4 * MIB, "span_bytes": 64 * MIB,
+                      "zones": [{"zone_idx": 0, "start_byte": 4 * MIB, "span_bytes": 64 * MIB, "raid_level": "raid1", "raid_devices": 2,
                                  "members": [{"drive_id": "d0"}]}], "unprotected_tails": []}
 
     def assert_written_identity(self, drives):

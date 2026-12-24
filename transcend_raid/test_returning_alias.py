@@ -112,32 +112,6 @@ class ReturningAliasTests(TestCase):
             self.assertEqual(returning.sibling_sources(self.state,self.zone,set(drives)-{"d1"},drives,"/dev/md112"), [])
             self.assertEqual(drives, before)
 
-    def test_sibling_reprotect_records_the_new_devid_only_after_registration(self):
-        import transcend_ops as ops
-        drives = {d["drive_id"]: d for d in self.state["drives"]}
-        omitted = drives["d1"]["partitions"][0]
-        omitted["recovery_name"] = {"zone_idx": 2}
-        commands = []
-        def identity(state, zone, path):
-            if path == "/dev/md113":
-                self.assertIn(["btrfs","device","add","-f",path,"/pool"], commands)
-                return "replacement", 12
-            self.assertFalse(commands and commands[-1][0] == "btrfs")
-            return "old-sibling", 3
-        with (patch.object(ops,"btrfs_device_count",return_value=3), patch.object(ops,"run_cmd",side_effect=lambda args, **opts: commands.append(args)),
-              patch.object(ops,"evacuate_btrfs_device"), patch.object(ops,"stop_md_zone"),
-              patch.object(ops,"create_md_zone",return_value="/dev/md113"),
-              patch.object(returning,"_registered_identity",side_effect=identity),
-              patch("transcend_remove_resume._partition_id",side_effect=lambda pool,m:"guid-"+m["drive_id"])):
-            updated = ops._reprotect_one_zone(z=self.zone,state=self.state,mountpoint="/pool",
-                                              surviving_ids=set(drives)-{"d1"},drive_by_id=drives,save=lambda: None)
-        self.assertEqual({m["drive_id"] for m in updated["members"]},set(drives)-{"d1"})
-        self.assertIsNone(omitted["zone_idx"])
-        record = omitted["recovery_name"]
-        self.assertEqual((record["md_uuid"],record["recovery_uuid"],record["devid"]),("old-sibling","replacement",12))
-        self.assertEqual(record["parts"],self.journal["parts"])
-        self.assertNotIn(["mdadm","--zero-superblock","--force",omitted["part_path"]],commands)
-
     def test_foreign_returned_partition_cannot_create_a_sibling_receipt(self):
         drives = {d["drive_id"]: d for d in self.state["drives"]}
         omitted = drives["d1"]["partitions"][0]
@@ -148,63 +122,3 @@ class ReturningAliasTests(TestCase):
             with self.assertRaisesRegex(TranscendSysError,"saved GPT identity"):
                 returning.sibling_sources(self.state,self.zone,set(drives)-{"d1"},drives,"/dev/md100")
         self.assertEqual(self.state,before)
-
-    def completed_zone(self):
-        drives = {drive["drive_id"]: drive for drive in self.state["drives"]}
-        self.state.pop("pending_remove")
-        self.state["unprotected_tails"] = []
-        self.zone["members"] = self.zone["members"][1:]
-        part = drives["d0"]["partitions"][0]
-        part.update(zone_idx=None, recovery_name={"zone_idx": 3, "fsid": "fs", "recovery_uuid": "current", "devid": 4})
-        return drives, part
-
-    def test_conversion_carries_the_exact_registered_successor_into_existing_receipts(self):
-        import transcend_ops as ops
-        drives, part = self.completed_zone()
-        self.state["redundancy"] = "sdr"
-        commands = []
-        created = {}
-        def create(path, level, members, **opts):
-            created.update(opts)
-            self.assertRegex(opts["md_uuid"], r"^[0-9a-f]{8}(:[0-9a-f]{8}){3}$")
-            return "/dev/md113"
-        def identity(state, zone, path):
-            if path == "/dev/md113":
-                self.assertIn(["btrfs", "device", "add", "-f", path, "/pool"], commands)
-                return created["md_uuid"], 9
-            self.assertFalse(commands)
-            return "current", 4
-        with (patch.object(ops, "btrfs_device_count", return_value=3), patch.object(ops, "evacuate_btrfs_device"),
-              patch.object(ops, "stop_md_zone"), patch.object(ops, "create_md_zone", side_effect=create),
-              patch.object(ops, "run_cmd", side_effect=lambda args, **opts: commands.append(args)),
-              patch.object(returning, "_registered_identity", side_effect=identity)):
-            updated = ops._reprotect_one_zone(z=self.zone, state=self.state, mountpoint="/pool",
-                                              surviving_ids=set(drives) - {"d0"}, drive_by_id=drives, save=lambda: None)
-        self.assertEqual(updated["raid_level"], "raid5")
-        self.assertEqual((part["recovery_name"]["recovery_uuid"], part["recovery_name"]["devid"]), (created["md_uuid"], 9))
-        self.assertNotIn(["mdadm", "--zero-superblock", "--force", part["part_path"]], commands)
-
-    def test_rebuild_refuses_changed_registered_source_before_modifying_md(self):
-        import transcend_ops as ops
-        drives, part = self.completed_zone()
-        for source in (("different", 4), ("current", 7)):
-            with (self.subTest(source=source), patch.object(ops, "btrfs_device_count", return_value=3),
-                  patch.object(returning, "_registered_identity", return_value=source),
-                  patch.object(ops, "run_cmd", side_effect=AssertionError("changed source reached MD mutation")) as run,
-                  patch.object(ops, "evacuate_btrfs_device") as evacuate):
-                with self.assertRaisesRegex(TranscendSysError, "registered source"):
-                    ops._reprotect_one_zone(z=self.zone, state=self.state, mountpoint="/pool",
-                                            surviving_ids=set(drives) - {"d0"}, drive_by_id=drives, save=lambda: None)
-                run.assert_not_called()
-                evacuate.assert_not_called()
-                self.assertEqual(part["recovery_name"]["devid"], 4)
-
-    def test_retiring_a_previously_recovered_zone_removes_its_obsolete_name_receipt(self):
-        import transcend_ops as ops
-        drives, part = self.completed_zone()
-        with (patch.object(ops, "btrfs_device_count", return_value=3), patch.object(ops, "run_cmd"),
-              patch.object(ops, "evacuate_btrfs_device"), patch.object(ops, "stop_md_zone"),
-              patch.object(returning, "_registered_identity", return_value=("current", 4))):
-            self.assertIsNone(ops._reprotect_one_zone(z=self.zone, state=self.state, mountpoint="/pool",
-                                                       surviving_ids={"d1"}, drive_by_id=drives, save=lambda: None))
-        self.assertNotIn("recovery_name", part)

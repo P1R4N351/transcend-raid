@@ -3,7 +3,7 @@
 Mixed-size drive pooling on Linux md RAID and Btrfs, packaged for
 [TranscendNAS](https://github.com/P1R4N351/TranscendNAS).
 
-**0.2.0 beta 1 is a pre-release for testing.** Keep a copy of the data
+**0.2.0 beta 2 is a pre-release for testing.** Keep a copy of the data
 elsewhere, and read [Known limitations](#known-limitations) first.
 
 TranscendRAID cuts the drives into zones, builds one Linux md array per zone
@@ -34,11 +34,11 @@ download it from the
 install it as root:
 
 ```sh
-apt install ./transcend-raid_0.2.0-beta.1_all.deb
+apt install ./transcend-raid_0.2.0-beta.2_all.deb
 ```
 
-A pool created by 0.1 can be used as it is. Do not go back to 0.1 while an
-operation is pending: it does not know the new records.
+A pool created by 0.1 or by 0.2.0 beta 1 can be used as it is. Do not go back
+to an older version while an operation is pending: it may not know the record.
 
 ## Commands
 
@@ -55,6 +55,7 @@ transcendraid reprotect --pool tank
 transcendraid monitor --pool tank
 transcendraid scrub --pool tank
 transcendraid assemble --pool tank --mountpoint /mnt/tank
+transcendraid destroy --pool tank --yes
 ```
 
 - `reprotect` rebuilds the degraded zones on the drives that are left, if they
@@ -62,6 +63,14 @@ transcendraid assemble --pool tank --mountpoint /mnt/tank
 - `relayout` splits a zone in which a drive of an unusual size ends, so that
   the drive's unused part joins the pool. `status` lists the splits that are
   worth making.
+- `set-redundancy` converts the pool zone by zone. If it stops, run it again
+  to go on, or with the other redundancy to go back.
+- `destroy` unmounts the pool, stops its arrays, wipes and deletes the pool's
+  partitions on the drives that are attached, and deletes its saved state. The
+  data on the pool is gone. A drive that is not attached keeps its partitions.
+  It refuses without `--yes`. Afterwards, stop the pool's timers, or the
+  monitor fails every five minutes until the next boot:
+  `systemctl stop 'transcendraid-*@tank.timer'`.
 
 `/usr/sbin/transcendraid` keeps pool state in `/data/subsystems/transcendraid`,
 which TranscendNAS upgrades carry forward. Set `TRANSCENDRAID_STATE_DIR`, or
@@ -82,8 +91,8 @@ commands and checks every disk against the boot pool and ZFS pools first.
 
 ## After an interruption
 
-`add`, `replace`, `remove`, `relayout` and `reprotect` record each step before
-they take it. After a crash, a kill or a power failure:
+`add`, `replace`, `remove`, `relayout`, `reprotect` and `set-redundancy` record
+each step before they take it. After a crash, a kill or a power failure:
 
 1. After a restart, `transcendraid-assemble.service` mounts the pool again. By
    hand: `transcendraid assemble --pool tank --mountpoint /mnt/tank`.
@@ -95,8 +104,8 @@ they take it. After a crash, a kill or a power failure:
 
 While an operation waits, the other commands that change the pool refuse.
 `monitor` continues a `reprotect` by itself; for the others it exits 1.
-`set-redundancy` keeps no such record; see
-[Known limitations](#known-limitations).
+Until an interrupted `set-redundancy` has converted its last zone, the pool
+counts as single redundancy.
 
 [docs/OPERATIONS.md](docs/OPERATIONS.md) describes every pending state, what
 the messages mean and what to do about them.
@@ -123,9 +132,9 @@ compute it from. `assemble` then reads the headers of the drives that are left:
 
 A zone started without a drive can hold damaged blocks where data was being
 written, also in older files that share a stripe with that data. Btrfs finds
-them by their checksums. `status` names the zones to check until a `scrub` has
-ended without an error. If `scrub` reports damage, restore or delete the
-damaged files and run it again. This command lists them:
+them by their checksums. `status` names the zones to check, and `monitor`
+alerts, until a `scrub` has ended without an error. If `scrub` reports damage,
+restore or delete the damaged files and run it again. This command lists them:
 
 ```sh
 find /mnt/tank -type f ! -exec sh -c 'cat "$1" > /dev/null 2>&1' _ {} \; -print
@@ -219,21 +228,16 @@ failed and that lacks a drive. `transcendraid assemble` can do that.
 
 ## Known limitations
 
-- `set-redundancy` cannot be resumed. If it is interrupted, the pool can fail
-  to mount after a restart, or stay `CRITICAL`, and no command finishes the
-  conversion. Convert a pool only when its data exists elsewhere.
 - A power failure while a zone lacks a drive can damage blocks that were being
   written (see above). Files with copy-on-write switched off (`chattr +C`) have
   no checksums, so damage in them is not found.
 - Btrfs keeps its metadata twice, but both copies can lie in the same zone. A
   power failure that damages both copies of one block keeps the pool from
   mounting. The tests never produced this; nothing rules it out.
-- `monitor` does not report that a scrub is due after a power failure; `status`
-  does.
 - If a drive that had left the pool is attached again at a restart while an
   `add`, a `replace` or a `relayout` is unfinished, `status` can count zones as
   missing. Detach that drive, restart, and run the unfinished command again.
-- There is no command to destroy or export a pool.
+- There is no command to export a pool.
 - Pool state lives on the boot device. A reinstall that does not carry
   `/data/subsystems/transcendraid` forward loses TranscendRAID's records; the
   data stays readable with the recovery procedure above.

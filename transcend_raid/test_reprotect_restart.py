@@ -98,6 +98,21 @@ class World(ExitStack):
         self.kill_after = kill_after
         self.effects = []
         self.detached = {2}
+        self._init_faults()
+        self._init_identity()
+        self.saved = make_state(redundancy)
+        self.shapes = {f"old-{z['zone_idx']}": (z["raid_level"], z["raid_devices"]) for z in self.saved["zones"]}
+        self.arrays = {z["zone_idx"]: {"uuid": f"old-{z['zone_idx']}", "level": z["raid_level"], "width": z["raid_devices"],
+                                       "members": {m["part_path"] for m in z["members"] if m["drive_id"] != "d2"},
+                                       "faulty": set(), "building": False}
+                       for z in self.saved["zones"]}
+        self.parked = {idx: None for idx in LAYOUT}
+        self.signs = {slice_path(d, idx): f"old-{idx}" for idx, drives in LAYOUT.items() for d in drives}
+        self.registered = {idx + 1: md(idx) for idx in LAYOUT}
+        self.next_devid = len(LAYOUT) + 1
+        self._install()
+
+    def _init_faults(self):
         self.no_space = set()
         self.fails_after_removal = set()
         self.sham_removal = set()
@@ -131,22 +146,13 @@ class World(ExitStack):
         self.hooks = {}
         self.unbuilt = set()
         self.udev_stuck = False
+
+    def _init_identity(self):
         self.serials = {}  # node -> serial of the disk now at that node, where it differs from the saved one
         self.lingering_labels = set()  # slices whose label link outlives their drive
         self.held_open = set()  # signed slices that another process keeps open: mdadm cannot open them, every time
         self.node_taken = set()  # drives that left and whose node another disk was given
         self.replaced_after = {}  # slice -> identity reads after which it is another partition
-        self.saved = make_state(redundancy)
-        self.shapes = {f"old-{z['zone_idx']}": (z["raid_level"], z["raid_devices"]) for z in self.saved["zones"]}
-        self.arrays = {z["zone_idx"]: {"uuid": f"old-{z['zone_idx']}", "level": z["raid_level"], "width": z["raid_devices"],
-                                       "members": {m["part_path"] for m in z["members"] if m["drive_id"] != "d2"},
-                                       "faulty": set(), "building": False}
-                       for z in self.saved["zones"]}
-        self.parked = {idx: None for idx in LAYOUT}
-        self.signs = {slice_path(d, idx): f"old-{idx}" for idx, drives in LAYOUT.items() for d in drives}
-        self.registered = {idx + 1: md(idx) for idx in LAYOUT}
-        self.next_devid = len(LAYOUT) + 1
-        self._install()
 
     def _install(self):
         put = lambda module, name, **kw: self.enter_context(patch.object(module, name, **kw))
@@ -499,6 +505,8 @@ class World(ExitStack):
         if array is None:
             # wait_md_idle reads /sys/block/<md>/md/sync_action and turns the missing file into this error.
             raise TranscendSysError(f"cannot verify {os.path.basename(device)} recovery state: [Errno 2] No such file or directory")
+        if array.pop("owes_resync", False):
+            array["building"] = True  # wait_md_idle wakes the array first, and md begins
         if array["building"]:
             self.build(zone_of(device)[0])
 
@@ -579,6 +587,9 @@ class World(ExitStack):
                 or array["uuid"] != journal.get("recovery_uuid") or len(array["members"]) != array["width"]
                 or device in self.registered.values()):
             raise AssertionError(f"wiped or added a device that is not this journal's complete new array: {argv}")
+        if array.get("owes_resync"):
+            # Seen on devices with start_ro=1: the resync begins under this write, and the readback finds the zone syncing.
+            raise AssertionError(f"wrote to an array that a boot left read-only before md did the resync that it owes: {argv}")
         if argv[0] == "btrfs":
             self.registered[self.next_devid] = device
             self.next_devid += 1
@@ -1639,6 +1650,17 @@ class ReprotectRestartTests(RestartCase):
             world.reprotect()
             self.assert_repaired(world, SDR)
             self.assertFalse({("stop", 1), ("create", 1)} & set(world.effects))
+
+    def test_verified_array_that_a_boot_left_read_only_is_woken_before_registration(self):
+        """md's start_ro=1, as on Debian: the array of a boot says idle and begins the resync that it owes at its first
+        write. No boot wakes this one, because the filesystem does not count it yet."""
+        with ExitStack() as stack:
+            world = self.killed_at(stack, ("save", 1, "add"))
+            world.arrays[1]["owes_resync"] = True
+            world.reprotect()
+            self.assert_repaired(world, SDR)
+            self.assertFalse({("stop", 1), ("create", 1)} & set(world.effects))
+            self.assertLess(world.effects.index(("built", 1)), world.effects.index(("wipe", 1)))
 
     def test_kept_journal_is_explained_in_the_error(self):
         with World() as world:
@@ -3331,6 +3353,22 @@ class StatusAndBootTests(unittest.TestCase):
              patch.object(rezone, "_array_state", side_effect=lambda dev: "inactive" if dev == "/dev/md127" else "clean"), \
              patch.object(rezone, "read_md_state", side_effect=AssertionError("read through a parked name")):
             self.assertFalse(rezone._ready(state, zone, journal, lambda *a, **k: set()))
+
+    def test_verified_array_is_woken_and_waited_for_only_if_it_is_the_journals(self):
+        state = make_state("sdr")
+        zone, journal = state["zones"][1], {"zone_idx": 1, "recovery_uuid": "new-1", "recovery_member_ids": ["d0", "d1"]}
+        target = {"members": [{"drive_id": d, "part_path": slice_path(int(d[1:]), 1)} for d in ("d0", "d1")],
+                  "raid_level": "raid1", "raid_devices": 2}
+        live = {"present": True, "real_dev": "/dev/md127", "level": "raid1", "raid_disks": 2, "degraded": 0, "sync_action": "idle"}
+        active = lambda *a, **k: {os.path.realpath(m["part_path"]) for m in target["members"]}
+        for uuid, waits, ready in (("new-1", 1, True), ("someone-else", 0, False)):
+            with self.subTest(uuid=uuid), patch.object(rezone, "_checkpoint", return_value=target), \
+                 patch.object(rezone, "_outdated", return_value=False), patch.object(rezone, "_parked", return_value=False), \
+                 patch.object(rezone, "read_md_state", return_value=live), patch.object(resume, "array_uuid", return_value=uuid), \
+                 patch.object(rezone, "wait_md_idle") as wait:
+                # sync_action says idle here: an array that a boot left read-only does, whatever md owes it.
+                self.assertEqual(rezone._ready(state, zone, journal, active), ready)
+                self.assertEqual([call.args for call in wait.call_args_list], [("/dev/md127",)] * waits)
 
     def test_array_that_cannot_be_read_blames_nobody(self):
         target = {"members": [{"drive_id": "d0", "part_path": slice_path(0, 1)}]}

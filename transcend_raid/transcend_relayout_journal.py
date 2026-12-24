@@ -5,6 +5,9 @@ other zones. For every piece it records the zone number and array UUID the piece
 drives, the partition the drive gets there: its number, its GUID and the partitions it replaces. `relayout` finishes
 a pending split from the last saved sub-step, and `reprotect` settles one before it repairs the pool. Every other
 command that changes the pool waits. This module only reads the journal.
+
+A journal without a zone number (zone_idx None) opens new zones above the highest one, which set-redundancy does once the
+pool has its new redundancy. It starts at the phase in which a split has only its pieces left to build.
 """
 from __future__ import annotations
 
@@ -20,8 +23,15 @@ def command(state: dict[str, Any]) -> str:
     return f"relayout --pool {state['pool']}"
 
 
+def opens_only(state: dict[str, Any]) -> bool:
+    """Whether the pending journal only opens new zones, and has no zone to take apart."""
+    return state[KEY]["zone_idx"] is None
+
+
 def describe(journal: dict[str, Any]) -> str:
     pieces = ", ".join(str(piece["zone_idx"]) for piece in journal["pieces"])
+    if journal["zone_idx"] is None:
+        return f"opening of new zones {pieces}"
     return f"split of zone {journal['zone_idx']} into zones {pieces}"
 
 

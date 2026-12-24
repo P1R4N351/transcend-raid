@@ -142,39 +142,5 @@ class DegradedReplaceAndAddTests(unittest.TestCase):
                 m_gpt.assert_not_called()
 
 
-
-    def test_set_redundancy_calls_promote_upper_bands_real_boundary(self) -> None:
-        """DDR -> SDR conversion invokes real transcend_ops_ext.promote_upper_bands with exact signature."""
-        st = {
-            "schema": ops.STATE_SCHEMA, "pool": "trtest_conv", "mountpoint": "/tmp/mnt",
-            "redundancy": "ddr", "min_zone_bytes": 64 * MIB, "next_zone_idx": 1, "unprotected_tails": [],
-            "zones": [{
-                "zone_idx": 0, "md_path": "/dev/md/trtest_conv_z0", "real_dev": "/dev/md127",
-                "start_byte": 4 * MIB, "span_bytes": 192 * MIB, "raid_level": "raid6", "raid_devices": 4,
-                "usable_bytes": 384 * MIB, "members": [
-                    {"drive_id": f"d{i}", "part_path": f"/dev/loop{i}p1", "part_num": 1} for i in range(4)
-                ],
-            }],
-            "drives": [
-                {"drive_id": "d0", "path": "/dev/loop0", "size_bytes": 256 * MIB, "serial": "s0", "status": "online", "partitions": [{"part_num": 1, "part_path": "/dev/loop0p1", "start_byte": 4 * MIB, "span_bytes": 192 * MIB, "zone_idx": 0}]},
-                {"drive_id": "d1", "path": "/dev/loop1", "size_bytes": 512 * MIB, "serial": "s1", "status": "online", "partitions": [{"part_num": 1, "part_path": "/dev/loop1p1", "start_byte": 4 * MIB, "span_bytes": 192 * MIB, "zone_idx": 0}]},
-                {"drive_id": "d2", "path": "/dev/loop2", "size_bytes": 512 * MIB, "serial": "s2", "status": "online", "partitions": [{"part_num": 1, "part_path": "/dev/loop2p1", "start_byte": 4 * MIB, "span_bytes": 192 * MIB, "zone_idx": 0}]},
-                {"drive_id": "d3", "path": "/dev/loop3", "size_bytes": 512 * MIB, "serial": "s3", "status": "online", "partitions": [{"part_num": 1, "part_path": "/dev/loop3p1", "start_byte": 4 * MIB, "span_bytes": 192 * MIB, "zone_idx": 0}]},
-            ],
-        }
-        with mock.patch("transcend_ops.pool_lock"), mock.patch("transcend_ops._load_operational_state", return_value=st), \
-             mock.patch("transcend_ops._is_mounted", return_value=True), mock.patch("transcend_ops.btrfs_device_count", return_value=2), mock.patch("transcend_ops._drive_present", return_value=True), \
-             mock.patch("transcend_ops.btrfs_usage", return_value={"device_size_bytes": 1024 * MIB, "used_bytes": 16 * MIB, "free_est_bytes": 1000 * MIB}), \
-             mock.patch("transcend_ops.evacuate_btrfs_device"), mock.patch("transcend_ops.run_cmd"), mock.patch("transcend_ops.stop_md_zone"), \
-             mock.patch("transcend_ops.create_md_zone", return_value="/dev/md126"), \
-             mock.patch("transcend_ops._ensure_tail_partition", side_effect=lambda d, sb, sp, pl: (f"{d['path']}p2", 2)), \
-             mock.patch("transcend_ops_ext.create_md_zone", return_value="/dev/md125"), \
-             mock.patch("transcend_ops_ext.run_cmd"), mock.patch("transcend_ops.save_state"), \
-             mock.patch("transcend_ops.cmd_status", side_effect=lambda **kw: {"redundancy": st["redundancy"], "zone_count": len(st["zones"])}):
-            res = ops.cmd_set_redundancy(pool="trtest_conv", target_redundancy="sdr", state_dir="/tmp", loop_only=True)
-        self.assertEqual(res["redundancy"], "sdr")
-        self.assertGreaterEqual(res["zone_count"], 2)
-
-
 if __name__ == "__main__":
     unittest.main()

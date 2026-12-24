@@ -73,15 +73,7 @@ def _plan_pieces(state: dict[str, Any], zone: dict[str, Any], plan: dict[str, An
                 part.update(zone_idx=None, partuuid=parts[member["drive_id"]])
     pieces = []
     for n, piece in enumerate(plan["pieces"]):
-        slots = {}
-        for did in piece["member_ids"]:
-            slot = ext.plan_tail(scratch[did], piece["start_byte"], piece["span_bytes"])
-            gone = {int(num) for num, _guid in slot["delete"]} | {int(slot["part_num"])}
-            scratch[did]["partitions"] = [p for p in scratch[did]["partitions"] if int(p["part_num"]) not in gone]
-            scratch[did]["partitions"].append({
-                "part_num": slot["part_num"], "partuuid": slot["partuuid"], "start_byte": piece["start_byte"],
-                "span_bytes": piece["span_bytes"], "zone_idx": first + n})
-            slots[did] = slot
+        slots = ext.plan_slots(scratch, piece["member_ids"], piece["start_byte"], piece["span_bytes"], first + n)
         pieces.append({"zone_idx": first + n, "start_byte": piece["start_byte"], "span_bytes": piece["span_bytes"],
                        "member_ids": list(piece["member_ids"]), "md_uuid": ext.fresh_md_uuid(), "slots": slots})
     assert sum(p["span_bytes"] for p in pieces) == zone["span_bytes"], "the pieces tile the zone"
@@ -114,6 +106,15 @@ def begin(state: dict[str, Any], zone: dict[str, Any], plan: dict[str, Any], hel
                   "remaining": {idx: roster[path] for idx, path in others.items()}, "old": copy.deepcopy(zone),
                   "phase": "planned", "pieces": pieces, "done": []}
     return state[KEY]
+
+
+def open_zones(state: dict[str, Any], pieces: list[dict[str, Any]]) -> None:
+    """Record new zones (ext.plan_upper_bands) as the pieces of a split whose old zone is gone already: what is left to do
+    for them is the same. Nothing on disk changes; the caller saves the state before anything does."""
+    assert state.get(KEY) is None, "one unfinished layout change at a time"
+    if pieces:
+        state["next_zone_idx"] = pieces[-1]["zone_idx"] + 1
+        state[KEY] = {"zone_idx": None, "phase": "cleared", "pieces": pieces, "done": []}
 
 
 def _saved_zone(state: dict[str, Any], journal: dict[str, Any]) -> dict[str, Any]:
