@@ -11,6 +11,7 @@ from returning_alias_mutations import RETURNING_ALIAS_MUTATIONS
 from beyondraid_math_mutations import BEYONDRAID_MATH_MUTATIONS
 from relayout_run_mutations import RELAYOUT_RUN_MUTATIONS
 from convert_mutations import CONVERT_MUTATIONS
+from timer_mutations import TIMER_MUTATIONS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST_SCRIPT = os.path.join(HERE, "test_transcendraid.py")
@@ -30,6 +31,7 @@ MUTATIONS: list[tuple[str, str, str, str, bool]] = [
     *BEYONDRAID_MATH_MUTATIONS,
     *RELAYOUT_RUN_MUTATIONS,
     *CONVERT_MUTATIONS,
+    *TIMER_MUTATIONS,
     ("cold_clear_omits_verified_inactive_target_from_boot", "transcend_remove_resume.py",
      "if inactive_clear_target(state, zone, pending, target):", "if False:", True),
     ("cold_clear_declines_reused_member_slots", "transcend_recovery_successor.py",

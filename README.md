@@ -3,7 +3,7 @@
 Mixed-size drive pooling on Linux md RAID and Btrfs, packaged for
 [TranscendNAS](https://github.com/P1R4N351/TranscendNAS).
 
-**0.2.0 beta 2 is a pre-release for testing.** Keep a copy of the data
+**0.2.0 beta 3 is a pre-release for testing.** Keep a copy of the data
 elsewhere, and read [Known limitations](#known-limitations) first.
 
 TranscendRAID cuts the drives into zones, builds one Linux md array per zone
@@ -34,11 +34,12 @@ download it from the
 install it as root:
 
 ```sh
-apt install ./transcend-raid_0.2.0-beta.2_all.deb
+apt install ./transcend-raid_0.2.0-beta.3_all.deb
 ```
 
-A pool created by 0.1 or by 0.2.0 beta 1 can be used as it is. Do not go back
-to an older version while an operation is pending: it may not know the record.
+A pool created by 0.1 or by an earlier 0.2.0 beta can be used as it is. Do not
+go back to an older version while an operation is pending: it may not know the
+record.
 
 ## Commands
 
@@ -68,13 +69,13 @@ transcendraid destroy --pool tank --yes
 - `destroy` unmounts the pool, stops its arrays, wipes and deletes the pool's
   partitions on the drives that are attached, and deletes its saved state. The
   data on the pool is gone. A drive that is not attached keeps its partitions.
-  It refuses without `--yes`. Afterwards, stop the pool's timers, or the
-  monitor fails every five minutes until the next boot:
-  `systemctl stop 'transcendraid-*@tank.timer'`.
+  It refuses without `--yes`. It also stops and disables the pool's timers.
 
 `/usr/sbin/transcendraid` keeps pool state in `/data/subsystems/transcendraid`,
 which TranscendNAS upgrades carry forward. Set `TRANSCENDRAID_STATE_DIR`, or
-pass `--state-dir`, to use another directory.
+pass `--state-dir`, to use another directory. The pool timers below check the
+pools in `/data/subsystems/transcendraid`: for a pool there, `init` and
+`assemble` start its timers, and `destroy` stops and disables them.
 
 The package installs:
 

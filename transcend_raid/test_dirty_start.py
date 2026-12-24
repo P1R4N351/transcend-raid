@@ -519,6 +519,7 @@ class CommandTests(unittest.TestCase):
         for argv, expected in (([], False), (["--without-missing"], True)):
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.object(cli, "cmd_assemble", return_value=dict(status, power_cut_warnings=["the note"], alias_warnings=["a name"])) as run, \
+                    mock.patch.object(cli, "start_pool_timers", return_value={"action": "started", "units": []}), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.assertEqual(cli.main(["assemble", "--pool", "p", "--mountpoint", "/m", *argv]), 0)
             self.assertEqual(run.call_args.kwargs["without_missing"], expected)

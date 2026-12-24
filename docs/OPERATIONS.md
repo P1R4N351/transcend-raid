@@ -43,6 +43,8 @@ For a PROTECTED pool, `--json status` also reports `relayout`: the zone splits t
 
 `monitor` also exits 1 with `action=alert_only` while `status` lists zones under `scrub_due` (see [After a power failure](#after-a-power-failure)).
 
+The package's timers run `monitor` every five minutes and `scrub` monthly, one pair per pool (`transcendraid-monitor@<pool>.timer`, `transcendraid-scrub@<pool>.timer`). `init` and `assemble` start both timers. `destroy` stops and disables them, ends a run that started during the destroy and clears the failure that run left. This happens only for a pool in `/data/subsystems/transcendraid`, the directory the timers' services read, and not without systemd. `--json` output reports the result under `timers`. Text output prints it, and a failed `systemctl` as a warning on stderr; the exit code stays that of the command.
+
 ## Adding and replacing drives
 
 When adding a drive or replacing a failed drive after recovery, the tool verifies each widened array and saves its current MD UUID, Btrfs device ID and enrolled partitions. When Btrfs has too little estimated free space to evacuate a zone, the tool grows that array in place. If Btrfs runs out of space during an evacuation anyway, the tool confirms that Btrfs still lists the array and that the filesystem is idle, and then switches to in-place growth. For a recovered array it also rechecks the original member. Check `--json status` after the command finishes. If a pool expanded with an earlier version reports a conflict between the recorded and mounted UUIDs, preserve the state file and disk images for manual reconciliation.
@@ -163,7 +165,7 @@ If the power fails while the pool is being written to, md has to compute the par
 - If the missing drive was already out of service before the power failed, `assemble` starts the zone without it and says so.
 - If the drive was in service until then, `assemble` stops and names it. Attach the drive and run `assemble` again: nothing is lost. If the drive is gone, run `assemble` with `--without-missing`.
 
-A zone that was started without a drive may hold damaged blocks where data was being written, also in older files that share a stripe with that data. Btrfs finds them by their checksums. `status` lists the zone under `scrub_due` until `scrub` has read the whole pool without an error. A file that was created with copy-on-write switched off (`chattr +C`) has no checksums, so damage in it is not found.
+A zone that was started without a drive may hold damaged blocks where data was being written, also in older files that share a stripe with that data. Btrfs finds them by their checksums. `status` lists the zone under `scrub_due` until `scrub` has read the whole pool without an error. Meanwhile `monitor` exits 1 with `action=alert_only`. A file that was created with copy-on-write switched off (`chattr +C`) has no checksums, so damage in it is not found.
 
 When `scrub` or `reprotect` reports damaged data, restore or delete the damaged files and run `scrub` again until it finds nothing. The kernel log names some of them (`dmesg`, lines with `checksum error` and a path), but it leaves out the rest when there are many. This command reads every file and lists all that are damaged:
 

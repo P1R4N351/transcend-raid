@@ -26,6 +26,7 @@ from transcend_ops import (
 )
 from transcend_late_drives import wait_seconds
 from transcend_sys import TranscendSysError, operation_timeout_seconds
+from transcend_timers import start_pool_timers, stop_pool_timers
 
 BYTES_PER_GIB = 1024 ** 3
 BYTES_PER_MIB = 1024 ** 2
@@ -141,6 +142,28 @@ def _add_drive_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParse
     sp_sr.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
 
 
+def _print_destroyed(data: dict[str, Any]) -> None:
+    """Render the outcome of destroy."""
+    assert data.get("destroyed") is True, "destroy output missing its outcome"
+    print(f"TranscendRAID {data['pool']} destroyed (was mounted at {data['mountpoint']})")
+    print(f"  Released: {', '.join(data['released_drives']) or 'no drive'}")
+    if data["skipped_drives"]:
+        print(f"  Not attached, partitions kept: {', '.join(data['skipped_drives'])}")
+
+
+def _print_timers(data: dict[str, Any]) -> None:
+    """Say what the command did with the pool's timers; a failure goes to stderr."""
+    timers = data.get("timers")
+    if not timers:
+        return
+    if timers["action"] == "failed":
+        print(f"warning: {timers['error']}", file=sys.stderr)
+    elif timers["action"] == "skipped":
+        print(f"  Timers left alone: {timers['reason']}")
+    else:
+        print(f"  Timers {timers['action']}: {', '.join(timers['units'])}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build TranscendRAID CLI argument parser."""
     p = argparse.ArgumentParser(prog="transcendraid", description="BeyondRAID-style Linux mdadm+btrfs pool manager")
@@ -218,6 +241,14 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     raise TranscendSysError(f"unknown command: {args.cmd}")
 
 
+def _manage_timers(args: argparse.Namespace, res: dict[str, Any]) -> None:
+    """Start the pool's timers after init or assemble, and stop them after destroy."""
+    if args.cmd in ("init", "assemble"):
+        res["timers"] = start_pool_timers(args.pool, args.state_dir, args.loop_only)
+    elif args.cmd == "destroy":
+        res["timers"] = stop_pool_timers(args.pool, args.state_dir, args.loop_only)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = _build_parser()
@@ -225,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         operation_timeout_seconds()
         res = _dispatch(args)
+        _manage_timers(args, res)
     except (TranscendSysError, AssertionError, ValueError) as exc:
         print(f"transcendraid error: {exc}", file=sys.stderr)
         return 2
@@ -232,10 +264,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2, sort_keys=True))
     elif args.cmd == "plan":
         _print_plan(res)
+    elif args.cmd == "destroy":
+        _print_destroyed(res)
     else:
         _print_status(res)
         for warning in [*res.get("power_cut_warnings", []), *res.get("alias_warnings", [])]:
             print(warning, file=sys.stderr)
+    if not args.json:
+        _print_timers(res)
     if args.cmd == "monitor" and res["action"] == "alert_only":
         if not args.json and res.get("auto_reprotect_error"):
             print(res["auto_reprotect_error"], file=sys.stderr)

@@ -8,4 +8,7 @@
 # parser keeps the last occurrence.
 set -eu
 : "${TRANSCENDRAID_STATE_DIR:=/data/subsystems/transcendraid}"
+# The timers' services run this script without that variable, so they read the default directory.
+# init, assemble and destroy start or stop a pool's timers only when its state is kept there.
+export TRANSCENDRAID_TIMER_STATE_DIR=/data/subsystems/transcendraid
 exec /usr/bin/python3 -B /usr/lib/transcend-raid/transcendraid.py --state-dir "$TRANSCENDRAID_STATE_DIR" "$@"

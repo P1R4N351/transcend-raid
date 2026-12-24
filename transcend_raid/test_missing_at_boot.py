@@ -193,7 +193,7 @@ class LateDriveTests(unittest.TestCase):
 
     def test_the_command_line_waits_and_the_function_alone_does_not(self):
         with mock.patch.dict(os.environ, {"TRANSCENDRAID_DISK_WAIT_SEC": "45"}), mock.patch.object(cli, "cmd_assemble", return_value={}) as run, \
-                mock.patch.object(cli, "_print_status"):
+                mock.patch.object(cli, "start_pool_timers", return_value={}), mock.patch.object(cli, "_print_status"):
             for said, expected in (([], 45), (["--without-missing"], 0)):  # whoever says that the drive is gone need not wait for it
                 cli.main(["assemble", "--pool", "trtestboot", "--mountpoint", "/m", *said])
                 self.assertEqual(run.call_args.kwargs["disk_wait"], expected)
