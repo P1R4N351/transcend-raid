@@ -270,4 +270,7 @@ They are voluntary, unlock nothing, and go to this repository's maintainers (PiS
 
 ## License
 
-Mozilla Public License 2.0. See `LICENSE` and `NOTICE`.
+Code: [PolyForm Noncommercial 1.0.0](LICENSE). Documentation: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+You may use, change and share this for any noncommercial purpose. You may not sell it or use it commercially.
+
+Versions published before 2026-12-26 (up to 0.2.0 beta 3) were released under the Mozilla Public License 2.0, and copies of them keep that licence.

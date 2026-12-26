@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Copyright (c) 2026 PiSCES - The Piranesi-Satraj Composite Expert System.
 """Assemble and mount every TranscendRAID pool that has saved state, then start its timers.
 

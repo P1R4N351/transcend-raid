@@ -1,5 +1,5 @@
 #!/usr/bin/make -f
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 export PYTHONDONTWRITEBYTECODE=1
 
 %:
