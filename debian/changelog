@@ -1,3 +1,174 @@
+transcend-raid (0.2.0~beta4+726aade0) experimental; urgency=medium
+
+  * Beta. Upstream commit 726aade0, see UPSTREAM.md.
+  * New licence: PolyForm Noncommercial 1.0.0 for the code, and
+    CC BY-NC-SA 4.0 for the documentation. Versions up to 0.2.0 beta 3
+    keep the Mozilla Public License 2.0.
+  * Every command looks at a disk once more before it writes to it. Before,
+    add and replace could overwrite a disk that has nothing to do with the
+    pool, destroy could delete its partitions, and the others could build
+    arrays on it: when a drive of the pool went away while the command
+    worked, another disk was plugged in, and Linux gave it the drive's device
+    name.
+  * assemble does not start a pool with an out-of-date copy of a drive, or
+    with a virtual disk that was put back to a snapshot. Before, md took such
+    a disk for current: the pool showed PROTECTED, and files that had been
+    written since could not be read.
+  * assemble does not start a pool whose disks were in use without each
+    other if md would go on with the older state. If it goes on with the one
+    that was used last, it takes only that one. Before, the disks that
+    appeared first at the start could win, or both states were mixed.
+  * assemble asks before it starts a pool from drives only that had dropped
+    out earlier, and names the ones that have the rest. The pool's file now
+    notes which drives the pool runs without. Before, such a pool started
+    with its old state.
+  * assemble does not start a pool in which one zone is older than the others
+    because the drive with the newer part is missing. It names the drive.
+  * assemble looks at each partition once more right before it starts an array.
+    Before, it could go by a drive with older contents when drives dropped out
+    for a moment and came back under each other's device names meanwhile.
+  * If more drives drop out than a zone can do without, assemble starts the
+    zone again from the drives that were in use last, or says which drive
+    can have newer data. If the pool cannot be mounted then, it undoes this.
+    status says CRITICAL, and monitor repairs nothing. Before, there was no
+    way back with transcendraid.
+  * A drive that missed a start stays out of the pool until replace gives it
+    back. Before, md sometimes took it back by itself, depending on how fast
+    the disks appeared.
+  * replace and add go on when another drive of the pool, or the new disk,
+    fails before they have finished. Before, such a command could never be
+    finished, and every other command refused while it was pending.
+  * replace and add list a new disk only when md has filled it. Before, a
+    new disk that failed meanwhile was listed as a drive of the pool, and
+    md's superblock was cleared on the drive that was still in use. If the
+    new disk has failed by the end of the command, it ends with an error.
+  * add and replace use a new zone only when md has built it with all of its
+    disks. Before, a command that was cut off meanwhile used the zone at
+    once when it was run again, and one whose new disk failed meanwhile used
+    it without that disk. The zone had no redundancy then, and data was
+    moved into it.
+  * replace takes the old drive out of a zone only when the new one is
+    filled. Before, it left at once if mdadm began to check the array at
+    that moment.
+  * remove works through the zones in another order. Before, it could get
+    stuck in a pool with one small drive and two much larger ones.
+  * When another drive fails while remove builds a zone again, reprotect
+    gives the removal up and builds the zone without that drive, also when
+    the drive still answers. monitor does this by itself. Before, both could
+    end with the same error each time.
+  * A remove that was cut off by a power failure goes on, also with a drive
+    attached that was replaced before, and after a drive has lost contact
+    for a moment. monitor no longer gives it up when md has only not begun
+    with the new array.
+  * After interrupted removals and a lost drive, every command could refuse
+    for good with "canonical name does not identify the saved recovery
+    array", although all zones were whole. assemble frees a pool that an
+    earlier version has left like that.
+  * A drive that was lost or replaced and is attached again no longer keeps
+    the names of the pool's arrays. Before, an add that was cut off could
+    not go on, or the pool was CRITICAL until that drive was detached.
+  * assemble starts a pool that lacks a drive when the disk of a drive that
+    was replaced earlier has its device name now. Before, it refused.
+  * In a pool with double redundancy, replace goes on when a second drive
+    fails while an earlier repair is unfinished.
+  * reprotect goes on when another drive loses contact while it repairs a
+    pool after a remove was cut off. Before, it could end with the same error
+    each time, and the pool stayed DEGRADED.
+  * init stops its arrays when it fails. Before, the next init on the same
+    disks was refused.
+  * A pool with double redundancy that is too full for a fourth drive says
+    how much has to be deleted. Before, add or replace failed at every
+    attempt, also after files had been deleted.
+  * add and replace can be finished in a pool that had been repaired after a
+    remove was cut off and a drive was lost.
+  * status, monitor and assemble know the new disk of an unfinished replace
+    or add. Before, a pool could start with the old contents of the drive
+    that was being replaced.
+  * init, add and replace refuse the disks of a pool that is stopped. Before,
+    they wiped them with --force-wipe if no md array held them.
+  * monitor raises an alarm while a pool is not mounted. Before, it exited 0
+    if the arrays looked healthy.
+  * init, add and replace accept a disk that was in a pool before. With
+    --force-wipe they stop the md arrays that Linux has built from its old
+    partitions. Before, they refused with "active holder", and each array
+    had to be stopped by hand. They never stop an array that may still be
+    needed, and they refuse a disk that a saved pool still uses.
+  * monitor raises no alarm for the work of a running remove, replace, add
+    or relayout. Before, it failed at almost every run during a rebuild.
+  * monitor does not wait with its repair while another command is at work on
+    the pool, such as reprotect by hand. Before, no other health check ran
+    until that command had ended, and nothing raised an alarm.
+  * init can use the name of an earlier pool while a disk of that pool is
+    attached. Before, it could stop halfway and leave a pool that no
+    command could read.
+  * If arrays of an earlier pool with the same name hold the array names,
+    assemble now starts the pool and destroy removes it. Before, assemble
+    failed, and destroy stopped halfway. status names an array that is in
+    the way.
+  * A disk of an earlier pool with the same name can have the same partition
+    labels as a drive of the pool. The pool knows its own partitions by their
+    PARTUUIDs and does not use such a disk. Before, the disk kept the pool
+    from starting without that drive, and beside the drive every command
+    refused.
+  * replace takes a drive's own disk when no array uses it any more: after
+    the drive was away for a while, after md has put it out, or when it
+    comes back wiped. status names the command. Before, neither replace nor
+    add took the disk, so a pool of two drives could not use it again.
+  * status and monitor look again while a command is changing a partition
+    table.
+  * assemble starts arrays again that Linux has started before a slow drive
+    appeared, as long as nothing was written to them. Before, the pool ran
+    without that drive.
+  * A new disk that dropped out during a replace, which was then finished
+    with another disk, no longer gets into the pool's arrays when it is
+    attached again. Before, the pool could fail to start.
+  * After a power failure, md compares the two halves of a mirror also when
+    only one of them was there for a while. Before, they could stay
+    different where data was being written. Btrfs finds that by its
+    checksums, except in files without them (chattr +C).
+  * When the only drive that has the data of a mirror loses contact while md
+    fills a new disk, and the power fails a moment later, assemble starts
+    the mirror from that drive. Before, md went by the half-filled disk, and
+    the pool did not start, although no file was missing.
+  * When a drive of the pool drops out during add or replace, the error says
+    so, and what to do.
+  * When both drives of a nearly full pool of two lose contact at the moment
+    when add changes a RAID level, the repeated add makes RAID5. Before, it
+    made a mirror of three there. No file was lost, but that part of the pool
+    held half as much.
+  * When a drive drops out right before add or replace widens a part of a
+    nearly full pool in place, the command stops and names the drive.
+    Before, that part was widened without it and could then lose no other
+    drive, not even the new one.
+  * If too many drives drop out while add or replace widens a part of the
+    pool in place, the command ends and says what to do. Before, it waited
+    for up to seven days, and no other command could change the pool. After
+    a restart with all drives attached, assemble starts that part again, and
+    the command goes on where it was.
+  * When a drive has lost its place in a part of the pool to another disk,
+    Linux can take its old partition back into that part at a start.
+    assemble, monitor and the commands that change the pool take it out
+    again. Before, a later start could fail with "unverified active members".
+  * reprotect, monitor and remove begin only if all data fits into the zones
+    that the pool has. Before, they counted the zones that new drives of
+    these sizes would get. In a nearly full pool the health check could then
+    begin a repair for which there was no room, every five minutes again.
+  * When Btrfs runs out of space during a remove all the same, the error says
+    to delete files and to run remove again.
+  * survivability in status --json goes by the drives that md has in
+    service. Before, survives_degraded was true for a DEGRADED pool that
+    could not lose another drive, and false for a healthy pool of two.
+  * A command goes on with the version that it began with when the package
+    is updated meanwhile. Before, a remove could stop with "ImportError". It
+    goes on when it is run again.
+  * The text of status says when the pool is not mounted.
+  * mutate_transcendraid.py can report a change that no test notices. Before,
+    a test that compares the source text failed for every change.
+  * The package build needs mdadm and btrfs-progs now, because some tests
+    start them.
+
+ -- PiSCES <282074240+P1R4N351@users.noreply.github.com>  Fri, 01 Jan 2027 20:35:30 +0000
+
 transcend-raid (0.2.0~beta3+49b98ac1) experimental; urgency=medium
 
   * Beta. Upstream commit 49b98ac1, see UPSTREAM.md.
