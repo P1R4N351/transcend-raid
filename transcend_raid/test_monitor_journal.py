@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import transcend_ops as ops
+import transcend_sys as storage
 import transcendraid as cli
 
 
@@ -19,11 +20,13 @@ class JournalMonitorTests(unittest.TestCase):
         self.path = Path(self.directory, self.pool + ".json")
         self.zone = {"zone_idx": 0, "md_path": "/dev/md/test", "raid_level": "raid1",
                      "raid_devices": 2, "usable_bytes": 4096,
-                     "members": [{"drive_id": "d0", "part_num": 1}, {"drive_id": "d1", "part_num": 1}]}
+                     "members": [{"drive_id": f"d{n}", "part_num": 1, "part_path": f"/dev/loop{n}p1"} for n in range(2)]}
         self.pending = {"drive_id": "d0", "zone_idx": 0, "phase": "clear"}
         self.save(self.pending)
+        self.enterContext(patch.object(storage, "MD_SYSFS", Path("/dev/null")))  # never the arrays of this machine
         self.enterContext(patch.object(ops, "refresh_device_paths"))
         self.enterContext(patch.object(ops, "_is_mounted", return_value=True))
+        self.enterContext(patch.object(ops, "mounted_at", return_value="/dev/md/test"))
         self.enterContext(patch.object(ops, "btrfs_usage", return_value={
             "device_size_bytes": 4096, "used_bytes": 0, "free_est_bytes": 4096}))
         self.drive = self.enterContext(patch.object(ops, "_drive_present", return_value=True))
@@ -49,23 +52,23 @@ class JournalMonitorTests(unittest.TestCase):
                            command, "--pool", self.pool])
         return rc, output.getvalue() if human else json.loads(output.getvalue())
 
-    def test_stopped_only_zone_loses_a_member_and_monitor_directs_manual_reprotect(self):
+    def test_stopped_only_zone_loses_a_member_and_monitor_repairs_or_directs_manual_reprotect(self):
+        """No other zone lists the drive. The removal cannot go on without it."""
+        self.repair.side_effect = ops.TranscendSysError("there is no room")
         self.md.return_value = {"real_dev": "/dev/md/test", "present": False, "degraded": -1}
         self.drive.side_effect = lambda path: path != "/dev/loop1"
         before = self.path.read_bytes()
         rc, view = self.invoke("monitor")
-        self.assertEqual((rc, view["action"], view["missing_zones"], view["degraded_zones"]),
-                         (1, "alert_only", 1, 0))
+        self.assertEqual((rc, view["action"], view["missing_zones"], view["degraded_zones"], view["auto_reprotect_error"]),
+                         (1, "alert_only", 1, 0, "there is no room"))
         self.assertIn(f"reprotect --pool {self.pool}", view["removal_status"])
         self.assertIn("d1", view["removal_status"])
         self.assertIn(f"reprotect --pool {self.pool}", self.invoke("monitor", human=True)[1])
         self.assertEqual(self.path.read_bytes(), before)
-        self.repair.assert_not_called()
+        self.assertEqual(self.repair.call_count, 2)
 
     def test_numeric_partial_clear_holder_directs_reprotect_only_for_a_proven_fault(self):
         from transcend_partial_clear import KickedMemberFault
-        self.zone["members"][0]["part_path"] = "/dev/loop0p1"
-        self.zone["members"][1]["part_path"] = "/dev/loop1p1"
         self.save(dict(self.pending, uuid="original"))
         self.md.return_value = {"real_dev": None, "present": False, "degraded": -1}
         before = self.path.read_bytes()

@@ -6,6 +6,7 @@ from typing import NamedTuple
 import transcend_quarantine as quarantine
 import transcend_remove_resume as removal
 from transcend_assemble import _md_identity
+from transcend_rebind import left_slices
 from transcend_rebuild_alias import _verify_failed_slots
 from transcend_sys import MD_SYSFS, TranscendSysError, _read_mounts, remove_stopped_zone_link, zone_link_snapshot
 
@@ -99,14 +100,13 @@ def _verify_array(state, zone, pending, device, paths, held, active_members):
             or device in mounted or paths.intersection(mounted) or quarantine._holders(device) or any(os.path.realpath(p) == device for _, p in
                 removal.btrfs_device_list(state["mountpoint"], strict=True))):
         raise TranscendSysError("partial clear holder conflicts with a live or registered array")
-    if (any(_md_identity("--examine", path, name) != pending["uuid"] for path in paths)
-            or {p.name for p in (disk / "slaves").iterdir()} != {os.path.basename(p) for p in held}):
+    array_state, there = (disk / "md" / "array_state").read_text().strip(), {"/dev/" + p.name for p in (disk / "slaves").iterdir() if p.exists()}
+    # A drive that was replaced and is attached again has an old slice with the same UUID. It can be in an array that waits, and to stop that writes nothing.
+    beside = left_slices(state) if array_state == "inactive" and there != held else set()
+    if any(_md_identity("--examine", path, name) != pending["uuid"] for path in paths) or not held <= there or not there <= held | beside:
         raise TranscendSysError("partial clear holder has unexpected components or MD identity")
-    array_state = (disk / "md" / "array_state").read_text().strip()
     if array_state == "inactive":
-        if held != paths:
-            raise TranscendSysError("inactive partial-clear holder is missing signed components")
-        return None
+        return None  # it can lack some: a drive that was unplugged and plugged in again has its slice in an array of its own
     live = removal.read_md_state(device)
     if (_md_identity("--detail", device, name) != pending["uuid"] or not live["present"]
             or (live["level"], live["raid_disks"]) != (zone["raid_level"], zone["raid_devices"])
@@ -163,7 +163,7 @@ def release(state, zone, pending, active_members, *, fault=None):
     else:
         planned, device = evidence
         if isinstance(device, KickedMemberFault):
-            raise TranscendSysError("partial-clear member failed; use degraded recovery")
+            raise removal.lacks_a_disk(zone["md_path"])
         if not planned or not device:
             return
     canonical = zone["md_path"]

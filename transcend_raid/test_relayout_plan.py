@@ -205,7 +205,8 @@ class RelayoutPlanTests(unittest.TestCase):
         for z in state["zones"]:
             level, width = tm.select_zone_geometry(len(z["members"]), "sdr")
             z.update(raid_level=level, raid_devices=width, usable_bytes=tm.compute_zone_usable(z["span_bytes"], level,
-                                                                                                  width))
+                                                                                                  width),
+                     members=[dict(m, part_num=z["zone_idx"] + 1) for m in z["members"]])
         usage = {"used_bytes": 1 << 30, "device_size_bytes": 1 << 40, "free_est_bytes": 1 << 39}
         for degraded, expected in ((0, relayout.relayout_view(state)), (1, None)):
             with (mock.patch.object(ops, "_load_operational_state", return_value=state),

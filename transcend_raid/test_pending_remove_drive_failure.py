@@ -96,6 +96,7 @@ class PendingFixture(ExitStack):
         self.enter_context(patch.object(rezone, "partlabel_path", side_effect=self._lbl_path))
         self.enter_context(patch.object(resume.os.path, "exists", side_effect=lambda p: p in self.sigs or p.endswith("_z1")))
         self.enter_context(patch.object(resume, "_partition_id", side_effect=lambda p, m: self.part_uuids[m["drive_id"]]))
+        self.enter_context(patch.object(resume, "_partition_inventory", side_effect=lambda: [{"path": f"/dev/loop{did[1:]}p2", "partuuid": guid} for did, guid in self.part_uuids.items()]))
         self.enter_context(patch.object(resume, "_member_md", side_effect=lambda p: self.sigs.get(p)))
         self.enter_context(patch.object(resume, "array_uuid", side_effect=lambda op, p: self.live_z1_uuid or "none"))
         self.enter_context(patch.object(resume, "stop_md_zone", side_effect=self._stop_z1))
@@ -107,7 +108,7 @@ class PendingFixture(ExitStack):
     def _drv_present(self, path: str) -> bool:
         return self.dead == "" or not path.endswith(self.dead[-1])
 
-    def _lbl_path(self, lbl: str) -> str | None:
+    def _lbl_path(self, lbl: str, _own=None) -> str | None:
         did = lbl.split("_")[1]
         p = f"/dev/loop{did[-1]}p{lbl[-1]}"
         return p if did != self.dead else None
@@ -207,11 +208,35 @@ class PendingRemoveDriveFailureTests(unittest.TestCase):
             self.assertEqual(fx.cmds, [])
 
     def test_foreign_partuuid_refuses_evacuated_recovery_before_zero_superblock(self) -> None:
-        with PendingFixture(dead_id="d1", registered=False) as fx:
+        def left_at_that(state, surviving_ids, present, save, error):
+            raise error  # how reprotect goes on without that slice is tested in test_emptied_by_remove.py
+        with PendingFixture(dead_id="d1", registered=False) as fx, patch.object(rezone, "take_over", side_effect=left_at_that):
             fx.part_uuids["d2"] = "foreign-partuuid"
             with self.assertRaisesRegex(TranscendSysError, "partition identity changed"):
                 ops.cmd_reprotect(pool=fx.pool, state_dir="/tmp", loop_only=True)
             self.assertEqual(fx.zeroed, [])
+
+    def test_a_disk_that_has_got_a_name_after_the_checks_is_not_written_to(self) -> None:
+        """The slices that are left were checked and cleared one after another. md writes to all of them then, whatever is on them."""
+        def left_at_that(state, surviving_ids, present, save, error):
+            raise error
+        for drive, found in (("d2", "puuid-other"), ("d3", "puuid-other"), ("d3", None)):
+            with self.subTest(drive=drive, found=found), PendingFixture(dead_id="d1", registered=False) as fx, patch.object(rezone, "take_over", side_effect=left_at_that):
+                own, path = fx.part_uuids[drive], f"/dev/loop{drive[1]}p2"
+                with patch.object(resume, "_prepare_blank_rebuild", side_effect=lambda *_: fx.part_uuids.update({drive: found})), self.assertRaisesRegex(
+                        TranscendSysError, f"^{path} is another partition now than when the command began: "):
+                    ops.cmd_reprotect(pool=fx.pool, state_dir="/tmp", loop_only=True)
+                self.assertNotIn("create", [argv[0] for argv in fx.cmds])
+                fx.part_uuids[drive] = own
+                ops.cmd_reprotect(pool=fx.pool, state_dir="/tmp", loop_only=True)
+                self.assertNotIn("pending_remove", fx.state)
+
+    def test_a_journal_of_the_first_version_has_no_identities_to_compare(self) -> None:
+        with PendingFixture(dead_id="d1", registered=False) as fx, patch.object(resume, "_normalize_pending_metadata", side_effect=lambda state, zone, pending, save: pending):
+            del fx.state["pending_remove"]["parts"]
+            ops.cmd_reprotect(pool=fx.pool, state_dir="/tmp", loop_only=True)
+            self.assertIn("create", [argv[0] for argv in fx.cmds])
+            self.assertNotIn("pending_remove", fx.state)
 
     def test_monitor_attempts_reprotect_when_pending_zone_missing_during_x3(self) -> None:
         st = {"pool": "trtestx3", "mounted": True, "degraded_zones": 1, "missing_zones": 1,

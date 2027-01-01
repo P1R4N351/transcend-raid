@@ -3,7 +3,8 @@ import os
 import re
 from uuid import uuid4
 
-from transcend_sys import TranscendSysError
+import transcend_replace_journal as replacing
+from transcend_sys import TranscendSysError, read_md_state
 
 MD_DEVICE = re.compile(r"/dev/md[0-9]+")
 MD_UUID = re.compile(r"[0-9a-fA-F]{8}(?::[0-9a-fA-F]{8}){3}")
@@ -71,12 +72,19 @@ def bind(path, device, uuid):
         raise TranscendSysError("cannot confirm the restored recovery name")
 
 
+def _half_widened(state, idx):
+    """Whether an unfinished replace or add has begun to widen this zone. Its array can be the widened one by now, and the pool's file gets that only at the
+    end of the step. The command checks the array itself when it goes on."""
+    journal = replacing.pending(state) or {"steps": [], "done": []}
+    return idx not in journal["done"] and any(step["zone_idx"] == idx and step.get("widen") for step in journal["steps"])
+
+
 def completed_identity_error(state, zone, live):
     import transcend_rebuild_alias as alias
     if not live["present"]:
         return None
     idx = zone["zone_idx"]
-    if alias._owner_journal(state, zone):
+    if alias._owner_journal(state, zone) or _half_widened(state, idx):
         return None
     receipts = [p["recovery_name"] for d in state.get("drives", []) for p in d.get("partitions", [])
                 if (p.get("recovery_name") or {}).get("zone_idx") == idx and p.get("zone_idx") is None]
@@ -141,6 +149,40 @@ def finish_rebuild(state, original, device, journal):
         part["recovery_name"].update(recovery_uuid=uuid, devid=devid)
 
 
+def follow_repair(state, zone, updated):
+    """The repair of an unfinished removal has put another array in the place of this zone's, or given the zone up. What was put on record at an earlier repair, about
+    slices that were left behind then, has to name the array that Btrfs uses now: every later command compares it."""
+    import transcend_returning_alias as returning
+    parts = _receipt_parts(state, zone)
+    if not parts:
+        return
+    if updated is None:
+        for part in parts:
+            del part["recovery_name"]
+        return
+    uuid, devid = returning._registered_identity(state, updated, os.path.realpath(updated["md_path"]))
+    for part in parts:
+        part["recovery_name"].update(recovery_uuid=uuid, devid=devid)
+
+
+def renew(state, active_members, warnings):
+    """assemble puts right what is on record of earlier losses. Up to version 0.2.0-beta.3 the repair of an unfinished removal left the UUID of the array before in it, and from then on
+    every command refused. The zone's name leads to an array of nothing but the zone's partitions, and Btrfs uses it: that is the one. Returns the warnings of this start, with
+    what cannot be put right, and without what the old record was the reason for."""
+    for zone in state["zones"]:
+        live = read_md_state(zone["md_path"]) if _receipt_parts(state, zone) else {"present": False}
+        if not completed_identity_error(state, zone, live) or (live["level"], live["raid_disks"]) != (zone["raid_level"], zone["raid_devices"]):
+            continue
+        try:
+            active = active_members(live["real_dev"], strict=True)
+            if active and active <= {os.path.realpath(member["part_path"]) for member in zone["members"]}:
+                follow_repair(state, zone, zone)
+                warnings = [text for text in warnings if not text.startswith(f"zone {zone['zone_idx']} name binding deferred: ")]
+        except (OSError, TranscendSysError) as error:
+            warnings = [*warnings, f"zone {zone['zone_idx']}: what is on record of an earlier loss does not name its array, and could not be put right: {error}"]
+    return warnings
+
+
 def begin_widen(state, zone, members, device, active_members, recreate):
     """Bind the source, historical records and expanded GPT roster before changing an MD."""
     import transcend_remove_resume as removal
@@ -172,12 +214,12 @@ def begin_widen(state, zone, members, device, active_members, recreate):
 
 
 def verify_widen(state, zone, device, transition, uuid, active_members, *, registered):
-    """Check canonical path, exact clean geometry, MD superblocks and all member GUIDs."""
+    """Check canonical path, exact geometry, MD superblocks and all member GUIDs. An array that Btrfs uses can have lost a drive since the widening began, and is
+    still the zone's own. One that it does not use yet has all of its members."""
     import transcend_recovery_identity as recovery
     import transcend_remove_resume as removal
-    if (os.path.realpath(zone["md_path"]) != device or removal.read_md_state(device).get("degraded") != 0
-            or removal._mounted_fsid(state["mountpoint"]) != transition["fsid"]):
-        raise TranscendSysError("widened array is not the expected healthy canonical device on the mounted pool")
+    if os.path.realpath(zone["md_path"]) != device or removal._mounted_fsid(state["mountpoint"]) != transition["fsid"]:
+        raise TranscendSysError("widened array is not the expected canonical device on the mounted pool")
     recovery.verify_device(state, zone, transition, device, uuid, active_members, registered=registered)
     if not registered and any(path == device for _, path in removal.btrfs_device_list(state["mountpoint"], strict=True)):
         raise TranscendSysError("widened recovery array is already registered; refusing to erase or add it")
@@ -225,6 +267,13 @@ def begin_replace(state, zone, member):
         if (did in old and old[did] != guid) or (did not in old and guid in old.values()):
             raise TranscendSysError("replacement member conflicts with historical recovery partition identity")
     return {"member": dict(member), "parts": {did: guid}}
+
+
+def change_widen_disk(state, zone, transition, gone, member):
+    """The widening goes on with another disk, whose partition takes the place of the planned one."""
+    bound = begin_replace(state, zone, member)
+    if bound and transition:
+        transition["parts"] = {did: guid for did, guid in transition["parts"].items() if did != gone} | bound["parts"]
 
 
 def finish_replace(state, zone, transition):

@@ -20,7 +20,7 @@ import stat
 import struct
 import subprocess
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 from uuid import UUID, uuid4
 
 from transcend_math import MAX_PARTITIONS
@@ -30,12 +30,15 @@ PROTECTED_DEV_RE = re.compile(
 )
 LOOP_DEV_RE = re.compile(r"^/dev/loop\d+$")
 POOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+LONGEST_NEW_NAME = 24  # <pool>_d99999_p128 has to fit into the label of a partition (36 characters), and <pool>_z99999 into what mdadm keeps of an array's name (31)
+SLICE_LABEL = re.compile(r"[a-z][a-z0-9_-]{1,31}_d[0-9]{1,6}_p[0-9]{1,3}")  # what this program calls a partition
 ALLOWED_LOOP_BACKING_PREFIXES = ("/var/tmp/transcend-", "/tmp/transcend-")
 CMD_TIMEOUT_SEC = 120
 DEFAULT_OPERATION_TIMEOUT_SEC = 7 * 24 * 60 * 60
 # subprocess pipe polling on Linux accepts a signed 32-bit millisecond timeout.
 MAX_OPERATION_TIMEOUT_SEC = (2**31 - 1) // 1000
 MD_SYSFS = Path("/sys/block")
+DISK_NAMES = Path("/dev/disk/by-id")
 CLASS_SYSFS = Path("/sys/class/block")
 MD_KERNEL_NAME = re.compile(r"md[0-9]+")
 # A new array is found through its members, not through the /dev/md name udev makes. Each bound is fixed.
@@ -43,12 +46,23 @@ MD_POLL_S = 0.25
 MD_FIND_POLLS = 40  # 10 s for the kernel to show the array that holds the members
 MD_LINK_POLLS = 40  # 10 s for udev to make /dev/md/<name> before the tool makes it
 MD_WAKE_POLLS = 40  # 10 s for md to begin the work that it held back
+MD_BEGIN_S = 10.0  # the same for work that md has just been given
 MD_SYSFS_GRACE_S = 10.0  # a missing md sysfs node counts as "not yet" for this long, once
 BTRFS_SYSFS = Path("/sys/fs/btrfs")
 # A busy udev can spend tens of seconds on one md event, and a large pool queues many of them at boot. The wait ends
 # as soon as the queue is empty.
 SETTLE_S = 90
 SETTLE_UDEV = ["udevadm", "settle", f"--timeout={SETTLE_S}"]
+# Present only while systemd is the init system (sd_booted(3)); absent in a chroot or a build container.
+SYSTEMD_RUN_DIR = "/run/systemd/system"
+NAMES_ADVICE = "Run assemble: it gives an array its name, or says what is in the way"
+# What status says under a zone whose array has failed, and every command that would change the pool.
+FAILURE = ("too many of its members have dropped out, and md takes no more data for it. Restart the machine with all drives attached, and run assemble if the "
+           "pool is not started by then. Do not wipe any of these drives before that")
+
+# What status says of an unfinished operation while a command holds the pool's lock, and (None) when the lock cannot be read.
+LOCK_NOTES = {True: "A pool operation holds the lock. Check status when it finishes.",
+              None: "Cannot read the pool lock. Check for an active operation before you go on."}
 
 
 class TranscendSysError(RuntimeError):
@@ -123,47 +137,102 @@ def block_size_bytes(device: str) -> int:
         raise TranscendSysError(f"cannot read the size of {device}: {exc}") from exc
 
 
+def _roster(md: Path, inactive: bool) -> set[str]:
+    """The kernel names of an array's members when it is inactive, or with inactive=False when it runs; else none. A member whose disk is
+    gone leaves a link that leads nowhere."""
+    try:
+        if ((md / "md" / "array_state").read_text().strip() == "inactive") != inactive:
+            return set()
+        return {link.name for link in (md / "slaves").iterdir() if link.exists()}
+    except OSError:
+        return set()
+
+
+def _arrays_holding(parts: list[str], inactive: bool) -> list[str]:
+    wanted = {os.path.basename(os.path.realpath(p)) for p in parts}
+    return ["/dev/" + md.name for md in sorted(MD_SYSFS.glob("md*")) if _roster(md, inactive) & wanted]
+
+
 def inactive_arrays_holding(parts: list[str]) -> list[str]:
     """md devices that are assembled but inactive with one of these partitions as a member. udev leaves an array it
     cannot start (one in the middle of a reshape) that way, without its /dev/md name, so it is found by its members."""
-    wanted = {os.path.basename(os.path.realpath(p)) for p in parts}
-    found = []
-    for md in sorted(MD_SYSFS.glob("md*")):
-        try:
-            state = (md / "md" / "array_state").read_text().strip()
-            members = set(os.listdir(md / "slaves"))
-        except OSError:
-            continue
-        if state == "inactive" and members & wanted:
-            found.append("/dev/" + md.name)
-    return found
+    return _arrays_holding(parts, inactive=True)
 
 
-def stop_leftovers(parts: list[str]) -> None:
+def running_arrays_holding(parts: list[str]) -> list[str]:
+    """md devices that run with one of these partitions as a member. When an array of an earlier pool has a zone's name,
+    udev gives the zone's own array another one, so it too is found by its members."""
+    return _arrays_holding(parts, inactive=False)
+
+
+def running_members(device: str) -> list[str]:
+    """The members of an md array that runs. None for one that does not, and for a path that leads to no array."""
+    return sorted("/dev/" + name for name in _roster(MD_SYSFS / os.path.basename(os.path.realpath(device)), inactive=False))
+
+
+def stop_leftovers(parts: list[str], beside: Collection[str] = (), running: bool = False) -> None:
     """Stop the inactive arrays that hold these partitions, before an array is created on them. A power cut while a
     zone's slices were being cleared can leave too few of them to start the old array. udev then keeps it assembled but
     inactive, without its /dev/md name, and nothing can be created on what it holds. An array that holds any other
-    partition as well is not this zone's leftover, and the command stops."""
-    wanted = {os.path.basename(os.path.realpath(p)) for p in parts}
-    for device in inactive_arrays_holding(parts):
-        others = set(os.listdir(MD_SYSFS / os.path.basename(device) / "slaves")) - wanted
+    partition as well, except those named by `beside`, is not this zone's leftover, and the command stops. A disk that is
+    gone can still be listed there: it does not count. With `running`, those that run are stopped as well."""
+    wanted = {os.path.basename(os.path.realpath(p)) for p in (*parts, *beside)}
+    for device in [*inactive_arrays_holding(parts), *(running_arrays_holding(parts) if running else ())]:
+        held = os.listdir(MD_SYSFS / os.path.basename(device) / "slaves")
+        others = {name for name in held if os.path.exists(f"/dev/{name}")} - wanted
         if others:
-            raise TranscendSysError(f"the inactive array {device} holds partitions of this zone and also "
+            raise TranscendSysError(f"the array {device} holds partitions of this zone and also "
                                     f"{', '.join(sorted(others))}; inspect and stop it before retrying")
         stop_md_zone(device)
+
+
+def stop_unused_arrays(parts: list[str]) -> list[str]:
+    """Stop the arrays that hold these partitions, whether or not they run. mdadm does not stop one that is in use; those are returned."""
+    kept = []
+    for device in [*inactive_arrays_holding(parts), *running_arrays_holding(parts)]:
+        try:
+            stop_md_zone(device)
+        except TranscendSysError:
+            kept.append(device)
+    return kept
 
 
 def stop_unfinished_arrays(parts: list[str], belongs: Callable[[str], bool]) -> None:
     """Stop the inactive arrays that hold these partitions, if belongs() says so of every partition in them. At boot udev
     puts each slice into its array and waits for those that are missing. An array whose drive died while the host was off
-    stays inactive, and mdadm cannot use the slices it holds. Stopping it writes nothing."""
+    stays inactive, and mdadm cannot use the slices it holds. Stopping it writes nothing. A disk that was unplugged since
+    leaves a link that leads nowhere, and does not count."""
     for device in inactive_arrays_holding(parts):
         try:
-            members = sorted(os.listdir(MD_SYSFS / os.path.basename(device) / "slaves"))
+            members = sorted(link.name for link in (MD_SYSFS / os.path.basename(device) / "slaves").iterdir() if link.exists())
         except FileNotFoundError:
             continue  # it is gone, and with it the hold
         if members and all(belongs(f"/dev/{name}") for name in members):
             stop_md_zone(device)
+
+
+def takes_no_write(error: TranscendSysError, way_on: str) -> TranscendSysError:
+    """The error for a slice that could not be cleared. Its drive can still be read, so the command ends there each time, and md knows nothing of it, because no array has the slice."""
+    return TranscendSysError(f"{error}. Its drive may have failed: see the kernel log. If this happens again, unplug that drive and {way_on}. {NOT_TOO_MANY}")
+
+
+def compare_again(real_md: str, places: list[int]) -> list[str]:
+    """Have md make the members of this array equal in these places of its bitmap. It begins with the next write to the array. What to tell the user when that
+    does not work."""
+    runs: list[list[int]] = []
+    for place in places:
+        if runs and place == runs[-1][1] + 1:
+            runs[-1][1] = place
+        else:
+            runs.append([place, place])
+    md = MD_SYSFS / os.path.basename(real_md) / "md"
+    try:
+        for at in range(0, len(runs), 100):  # the kernel takes a page of text at a time
+            (md / "bitmap_set_bits").write_text(" ".join(f"{first}-{last}" for first, last in runs[at:at + 100]), encoding="utf-8")
+    except OSError as error:
+        return [f"the members of {real_md} can differ since the last power failure, and md could not be told where ({error.strerror}). Have it make them equal "
+                f"everywhere: echo repair > {md}/sync_action"]
+    return []
 
 
 def release_stale_suspend(real_md: str) -> bool:
@@ -229,6 +298,18 @@ def _read_mounts() -> set[str]:
     return mounted
 
 
+def mounted_at(path: str) -> str | None:
+    """What is mounted at this path: the device, or the name that the filesystem has instead of one. None when nothing is."""
+    target, found = os.path.realpath(path), None
+    with open("/proc/mounts", "r", encoding="utf-8", errors="surrogateescape") as table:
+        for line in table:
+            # The kernel shows a space in a name as a backslash and 040.
+            source, place = (re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), field) for field in line.split()[:2])
+            if os.path.realpath(place) == target:
+                found = os.path.realpath(source) if source.startswith("/") else source  # the last one hides those before it
+    return found
+
+
 def _loop_backing_file(dev_path: str) -> str:
     """Return backing file path for a loop device via losetup --output BACK-FILE."""
     proc = run_cmd(["losetup", "--output", "BACK-FILE", "--noheadings", dev_path], check=False)
@@ -240,7 +321,7 @@ def _loop_backing_file(dev_path: str) -> str:
 def _probe_lsblk(dev_path: str) -> dict[str, Any]:
     """Query lsblk JSON metadata for a single block device."""
     proc = run_cmd(
-        ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL", dev_path],
+        ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL,PARTLABEL", dev_path],
         check=False,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -252,19 +333,69 @@ def _probe_lsblk(dev_path: str) -> dict[str, Any]:
     return devs[0]
 
 
-def _check_target_tree(info: dict[str, Any], mounted: set[str], allow_wipe_signatures: bool) -> None:
-    """Allow offline signatures with force, but reject any mounted node or active holder."""
+def _contents(path: str, node: dict[str, Any]) -> str | None:
+    """What is on a disk or a partition. lsblk has it from udev. But udev names nothing when it has found two kinds, such as a file system on a partition that
+    was in a ZFS pool once, or when the disk did not answer it. So wipefs reads the disk itself. A partition table alone counts as nothing, as each
+    partition is looked at itself."""
+    if node.get("fstype"):
+        return str(node["fstype"])
+    ends = _ends(path)  # first of all: after that, wipefs reads from the disk as well
+    rows = json.loads(run_cmd(["wipefs", "--no-act", "--json", "--output", "TYPE,USAGE", path]).stdout)["signatures"] or []
+    found = ", ".join(sorted({row["type"] for row in rows if row["usage"] != "partition-table"}))
+    if found or rows and node.get("children"):
+        return found or None
+    return (_hidden_partitions(path) if rows else None) or _nameless(node, ends, bool(rows))
+
+
+def _ends(path: str) -> tuple[bytes, bytes]:
+    """The first and the last MiB of a disk or a partition, read from the disk: while a program keeps it open, Linux can go on showing what was there before."""
+    try:
+        with open(path, "rb") as disk:
+            os.posix_fadvise(disk.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            first = disk.read(1024 * 1024)
+            disk.seek(max(0, disk.seek(0, os.SEEK_END) - 1024 * 1024))
+            return first, disk.read(1024 * 1024)
+    except OSError as error:
+        raise TranscendSysError(f"cannot read {path}: {error}") from error
+
+
+def _nameless(node: dict[str, Any], ends: tuple[bytes, bytes], table: bool) -> str | None:
+    """Data that wipefs knows no name for, such as an encrypted disk without a header. Where nothing is, each sector has the same byte all over. What a pool has
+    left in a slice that it gave back is no data. There mdadm has filled the sector of the superblock, 4 KiB from the start, with zeros."""
+    if SLICE_LABEL.fullmatch(node.get("partlabel") or "") and not any(ends[0][4096:4608]):
+        return None
+    first, last = (ends[0][24 * 1024:], ends[1][:-20 * 1024]) if table else ends  # a GPT takes up to 24 KiB at the start, and 20 at the end
+    sectors = [data[at:at + 512] for data in (first, last) for at in range(0, len(data), 512)]
+    return None if all(sector.count(sector[0]) == len(sector) for sector in sectors) else "data of an unknown kind"
+
+
+def _hidden_partitions(path: str) -> str | None:
+    """There is a partition table, but Linux shows no partition. Does the table list any? A disk from a USB case can have been used with sectors of another size,
+    and a disk of which only the first sector was overwritten still has its files."""
+    table = run_cmd(["sfdisk", "--json", path], check=False)
+    if table.returncode != 0:
+        return "a partition table that sfdisk cannot read"
+    return "partitions that Linux does not show" if (json.loads(table.stdout).get("partitiontable") or {}).get("partitions") else None
+
+
+def _check_target_tree(info: dict[str, Any], mounted: set[str], allow_wipe_signatures: bool,
+                       released: Collection[str] = (), left: Collection[str] = ()) -> None:
+    """Allow offline signatures with force, but reject any mounted node or active holder. `released` names arrays that
+    transcend_old_arrays is about to stop; they are no holders, but a mount or a holder of theirs still counts. `left` names
+    arrays that go on without this disk: what is on them does not matter."""
     stack = [info]
     for _ in range(256):
         node = stack.pop()
         path = os.path.realpath(node["path"])
         if path in mounted or node.get("mountpoint"):
             raise TranscendSysError(f"refusing mounted target or descendant: {path}")
-        if node is not info and node.get("type") != "part":
-            raise TranscendSysError(f"refusing target with active holder: {path}")
-        if node.get("fstype") and not allow_wipe_signatures:
-            raise TranscendSysError(f"{path} carries signature {node['fstype']!r}; pass --force-wipe if intended")
-        stack.extend(node.get("children") or [])
+        if node is not info and node.get("type") != "part" and path not in released:
+            hint = f"; if nothing needs that array, stop it with `mdadm --stop {path}` and try again"
+            raise TranscendSysError(f"refusing target with active holder: {path}" + (hint if path.startswith("/dev/md") else ""))
+        found = None if allow_wipe_signatures else _contents(path, node)
+        if found:
+            raise TranscendSysError(f"{path} carries signature {found!r}; pass --force-wipe if intended")
+        stack.extend(child for child in node.get("children") or [] if os.path.realpath(child["path"]) not in left)
         if not stack:
             return
     raise TranscendSysError("device hierarchy exceeded 256 nodes")
@@ -286,6 +417,12 @@ def validate_target_device(
         raise TranscendSysError(f"cannot claim {real} exclusively for validation: {exc}") from exc
     os.close(fd)
     return _target_identity(real, info)
+
+
+def lasting_name(disk: str) -> str:
+    """A name that still leads to this disk after a restart, for a command that is run later: /dev/sdb can be another disk by then. The node itself when udev
+    has given it no such name."""
+    return min((str(link) for link in DISK_NAMES.glob("*") if os.path.realpath(link) == disk), default=disk)
 
 
 def validate_enrolled_target(dev_path: str, *, loop_only: bool) -> tuple[str, int, str]:
@@ -335,14 +472,19 @@ def part_path(dev_path: str, part_num: int) -> str:
     return f"{dev_path}{part_num}"
 
 
+OTHER_NAMES = "disks were unplugged meanwhile, and have got other names. Run the command again. If it names a new disk, use the name that the disk has now"
+
+
 def write_gpt_partitions(
     dev_path: str,
     slices: list[tuple[int, int]],
     *,
     label_prefix: str,
+    seen: tuple[int, str],
     partuuids: list[str] | None = None,
 ) -> list[str]:
-    """Write fresh GPT partition table from (start_byte, span_byte) list via sfdisk."""
+    """Write fresh GPT partition table from (start_byte, span_byte) list via sfdisk. seen is the size and the serial number that the disk had when it was checked:
+    another disk can have got its name since."""
     assert len(slices) > 0, "at least one partition slice required"
     if len(slices) > MAX_PARTITIONS:
         # sfdisk would write the first MAX_PARTITIONS, print "All partitions used." and exit 0.
@@ -361,6 +503,8 @@ def write_gpt_partitions(
         )
         paths.append(part_path(dev_path, idx))
     script = "\n".join(lines) + "\n"
+    if _target_identity(dev_path, _probe_lsblk(dev_path))[1:] != seen:
+        raise TranscendSysError(f"{dev_path} is another disk now than when the command began: {OTHER_NAMES}")
     run_cmd(["sfdisk", "--wipe", "always", "--wipe-partitions", "always", dev_path], input_text=script)
     run_cmd(["partprobe", dev_path], check=False)
     run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
@@ -379,13 +523,15 @@ def append_gpt_partition(
     part_name: str,
     partuuid: str | None = None,
 ) -> str:
-    """Append a single GPT partition into unallocated tail space without touching active parts."""
+    """Append a single GPT partition into unallocated tail space without touching active parts. An old slice may have begun
+    at the same place. Its md superblock is wiped before the partition exists: udev would put the partition into the old array,
+    and an array that holds it keeps it from the new one."""
     assert start_byte % 512 == 0 and span_byte % 512 == 0, "sector alignment required"
     start_s = start_byte // 512
     size_s = span_byte // 512
     guid = f", uuid={partuuid}" if partuuid is not None else ""
     line = f"start={start_s}, size={size_s}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"{part_name}\"{guid}\n"
-    run_cmd(["sfdisk", "--append", "--no-reread", dev_path], input_text=line)
+    run_cmd(["sfdisk", "--append", "--no-reread", "--wipe-partitions", "always", dev_path], input_text=line)
     run_cmd(["partx", "-u", dev_path], check=False)
     run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
     p = part_path(dev_path, part_num)
@@ -448,6 +594,12 @@ def delete_gpt_partition(dev_path: str, part_num: int) -> None:
 def md_dev_path(pool: str, zone_idx: int) -> str:
     """Return canonical /dev/md/<pool>_z<idx> path."""
     return f"/dev/md/{pool}_z{zone_idx}"
+
+
+def same_name(shown: str, name: str) -> bool:
+    """Whether an array for which mdadm shows this MD_NAME has this name. In front of a colon is the name of a host. mdadm 4.4 keeps only 31 characters of a
+    name. The pools of earlier versions could have longer ones, and they have to start all the same."""
+    return shown.rsplit(":", 1)[-1] in (name, name[:31])
 
 
 def new_md_uuid() -> str:
@@ -588,6 +740,11 @@ def _create_argv(md_path: str, level: str, parts: list[str], use_bitmap: bool, m
     return argv + list(parts)
 
 
+NOT_TOO_MANY = "Do not unplug it if more drives would be out then than the pool can lose (see status): copy the files to another place instead"
+A_DISK_FAILED = ("A disk may have failed: see the kernel log. Run the command again, with another disk if it is the new one. If it is a drive that the pool has already, and this "
+                 "happens again, unplug that drive first. " + NOT_TOO_MANY)
+
+
 def create_md_zone(
     md_path: str,
     level: str,
@@ -599,33 +756,59 @@ def create_md_zone(
 ) -> str:
     """Create a clean mdadm zone array and return its /dev/mdN kernel device. The array is found through its members
     and the UUID it was created with, and only then is its /dev/md name checked or made: a busy udev can make the
-    name late, and the name is not the array's identity."""
+    name late, and the name is not the array's identity. Building it takes hours, and a disk can fail meanwhile. An
+    array that lacks one does not have the redundancy that it was made for, so it is not used."""
     assert level in ("raid1", "raid5", "raid6"), f"unsupported level {level}"
     assert len(parts) >= 2, "mdadm zone requires >= 2 member partitions"
     members = _member_names(parts)
     md_uuid = md_uuid or new_md_uuid()
     uuid_hex = _md_uuid_hex(md_uuid)
+    if held := running_arrays_holding(parts):
+        # mdadm refuses then, but only after --zero-superblock --force has cleared the slices under that array (measured).
+        raise TranscendSysError(f"cannot create {md_path}: {', '.join(held)} runs with one of {', '.join(parts)}")
     if not members_cleared:
         for p in parts:
             run_cmd(["mdadm", "--zero-superblock", "--force", p], check=False)
-    run_cmd(_create_argv(md_path, level, parts, use_bitmap, md_uuid))
+    try:
+        run_cmd(_create_argv(md_path, level, parts, use_bitmap, md_uuid))
+    except TranscendSysError as error:
+        if "Failed to write metadata" not in str(error):
+            raise
+        raise TranscendSysError(f"{error}. {A_DISK_FAILED}") from error
     # Best effort only: the array is found through its members below, whether or not udev has caught up.
     run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
     real_md = _created_array(members, uuid_hex)
     bind_md_name(md_path, real_md)
     wait_md_idle(real_md)
+    there = members_in_service(real_md) or set()
+    if lacking := [part for part in parts if os.path.basename(os.path.realpath(part)) not in there]:
+        done = f"md built {real_md} without {', '.join(lacking)}" if there else f"md could not build {real_md}"
+        raise TranscendSysError(f"{done}. {A_DISK_FAILED}")
     return real_md
 
 
 def _md_work_left(md: Path) -> bool:
-    """Whether an array has parity to compute, or a member to build: one with a slot that is neither in sync nor faulty."""
+    """Whether md has something to do in an array: parity to compute, a member to build, that is one with a slot that is neither in sync nor faulty, or a spare that
+    has a place to go to. It takes the place of a member that is missing, and by itself also that of one that is to be replaced."""
     if (md / "resync_start").read_text().strip() != "none":
         return True
+    spares, places = 0, int((md / "degraded").read_text())
     for member in sorted(md.glob("dev-*")):
-        flags = set((member / "state").read_text().strip().split(","))
-        if not flags & {"in_sync", "faulty"} and (member / "slot").read_text().strip() != "none":
+        flags, slot = set((member / "state").read_text().strip().split(",")), (member / "slot").read_text().strip()
+        if not flags & {"in_sync", "faulty"} and slot != "none":
             return True
-    return False
+        spares += slot == "none" and "spare" in flags
+        places += {"in_sync", "want_replacement"} <= flags
+    return bool(spares and places)
+
+
+def _rests(md: Path) -> bool:
+    """Whether an array that says "idle" has nothing to do either. md also says that for a moment before it begins with a slice that it was given: a replace tried to
+    begin the exchange that md had just begun by itself (seen on a machine)."""
+    try:
+        return not _md_work_left(md)
+    except OSError:
+        return False  # a member has just left the array
 
 
 def wake_array(device: str) -> None:
@@ -646,28 +829,35 @@ def wake_array(device: str) -> None:
 
 
 def wait_md_idle(real_md: str, max_polls: int | None = None) -> None:
-    """Wait for an idle array with no pending reshape; retain explicit short poll limits for callers. A sysfs node the
-    kernel has not made yet counts as "not yet" for MD_SYSFS_GRACE_S from the first time it is missing, never longer."""
+    """Wait for an idle array with no pending reshape; retain explicit short poll limits for callers. A sysfs node the kernel has not made yet counts as "not
+    yet" for MD_SYSFS_GRACE_S from the first time it is missing, never longer. An array that has something to do gets MD_BEGIN_S to begin with it. md can leave
+    a spare alone when it could not fill it. An array that fails in the middle of a reshape goes on with it only when it is assembled again, so nothing is left
+    to wait for. md goes on saying "reshape" then (seen on Debian 13 with Linux 6.12)."""
     md_name = os.path.basename(os.path.realpath(real_md))
     md = MD_SYSFS / md_name / "md"
     wake_array(real_md)
     timeout = operation_timeout_seconds() if max_polls is None else max_polls * 0.5
     deadline = time.monotonic() + timeout
-    interval = 0.5
-    last = "unknown"
-    missing_until = 0.0
+    interval, last = 0.5, "unknown"
+    missing_until = begins_until = 0.0
     # Bounded by the shortest sleep, so that the elapsed-time deadline, not the count, ends the wait.
     for _ in range(int(timeout / MD_POLL_S) + 1):
-        missing = False
+        soon = False
         try:
             last = (md / "sync_action").read_text().strip()
-            if last == "idle":
-                position = (md / "reshape_position").read_text().strip()
-                if position == "none":
-                    return
+            position = (md / "reshape_position").read_text().strip() if last in ("idle", "reshape", "frozen") else "none"
+            if position != "none" and has_failed(real_md):
+                raise TranscendSysError(f"{real_md} has failed: {FAILURE}")
+            if last != "idle":
+                begins_until = 0.0
+            elif position != "none":
                 last = f"idle with reshape_position={position}"
+            else:
+                soon, begins_until = True, begins_until or time.monotonic() + MD_BEGIN_S
+                if _rests(md) or time.monotonic() >= begins_until:
+                    return
         except FileNotFoundError as exc:
-            missing, missing_until = True, missing_until or time.monotonic() + MD_SYSFS_GRACE_S
+            soon, missing_until = True, missing_until or time.monotonic() + MD_SYSFS_GRACE_S
             if time.monotonic() >= missing_until:
                 raise TranscendSysError(f"cannot verify {md_name} recovery state: {exc}") from exc
             last = f"{exc.filename} is missing"
@@ -676,8 +866,8 @@ def wait_md_idle(real_md: str, max_polls: int | None = None) -> None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(MD_POLL_S if missing else interval, remaining))
-        if max_polls is None and not missing:
+        time.sleep(min(MD_POLL_S if soon else interval, remaining))
+        if max_polls is None and not soon:
             interval = min(30, interval * 2)
     raise TranscendSysError(f"{md_name} did not finish recovery within {timeout:g}s (last state: {last})")
 
@@ -704,11 +894,26 @@ def remove_stopped_zone_link(md_path: str, snapshot) -> None:
         pass
 
 
+def cancel_late_start(device: str) -> None:
+    """When a disk is plugged in, udev gives each old array that lacks members, but has enough of them to run, a timer that
+    starts it half a minute later or more. If the array has been stopped by then, that start fails and leaves a failed unit. So
+    the timer of an array that was never started is stopped before the array is."""
+    name = os.path.basename(os.path.realpath(device))
+    try:
+        never_started = (MD_SYSFS / name / "md" / "array_state").read_text().strip() == "inactive"
+    except OSError:
+        return  # there is no such array
+    if never_started and os.path.isdir(SYSTEMD_RUN_DIR):
+        # Not checked: most arrays have no such timer.
+        run_cmd(["systemctl", "stop", f"mdadm-last-resort@{name}.timer"], check=False)
+
+
 def stop_md_zone(md_path: str) -> None:
     """Stop an mdadm array cleanly and wait for udev settle."""
     real_md = os.path.realpath(md_path)
     snapshot = zone_link_snapshot(md_path, real_md)
     if os.path.exists(real_md):
+        cancel_late_start(real_md)
         run_cmd(["mdadm", "--stop", real_md])
     run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
     remove_stopped_zone_link(md_path, snapshot)
@@ -721,7 +926,7 @@ def md_member_role(real_md: str, part: str) -> str | None:
     path = f"/sys/block/{os.path.basename(real_md)}/md/dev-{kname}/state"
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            flags = set(fh.read().strip().split(","))
+            flags = set(fh.readline().strip().split(","))  # one read: with a second one, the end of a longer new state can follow the old one
     except FileNotFoundError:
         return None
     if "faulty" in flags:
@@ -729,6 +934,64 @@ def md_member_role(real_md: str, part: str) -> str | None:
     if "in_sync" in flags:
         return "in_sync"
     return "replacement" if "replacement" in flags else "spare"
+
+
+def member_words(member: Path) -> set[str]:
+    """What md says of a member of an array, from the member's directory in sysfs. Nothing when it is gone."""
+    try:
+        with open(member / "state", "r", encoding="utf-8") as fh:
+            return set(fh.readline().strip().split(","))  # one read, as in md_member_role
+    except OSError:
+        return set()
+
+
+def members_in_service(device: str) -> set[str] | None:
+    """The kernel names of the members that have the data of an array. None when the array does not run."""
+    md = MD_SYSFS / os.path.basename(os.path.realpath(device)) / "md"
+    try:
+        state = (md / "array_state").read_text().strip()
+    except OSError:
+        return None
+    if state in ("clear", "inactive"):
+        return None
+    if state == "broken":  # more members are gone than the array can do without. md never puts out the last one of a mirror
+        return set()
+    # md goes on listing a disk that is gone until it has to write to it.
+    return {member.name.removeprefix("dev-") for member in md.glob("dev-*")
+            if member_words(member) & {"in_sync", "faulty"} == {"in_sync"} and (member / "block" / "dev").exists()}
+
+
+def members_needed(level: str, width: int) -> int:
+    """How many members an array needs to have all its data."""
+    return {"raid1": 1, "raid5": width - 1, "raid6": width - 2}.get(level, width)
+
+
+def _too_few(device: str, there: set[str]) -> bool:
+    """Whether these members are too few for an array that runs. No when it is gone, or the kernel has not made all its nodes yet."""
+    md = MD_SYSFS / os.path.basename(os.path.realpath(device)) / "md"
+    try:
+        level, width = (md / "level").read_text().strip(), int((md / "raid_disks").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return len(there) < members_needed(level, width)
+
+
+def has_failed(device: str) -> bool:
+    """Whether an array that runs has lost more members than it can do without. md takes no more data for it then."""
+    there = members_in_service(device)
+    return there is not None and _too_few(device, there)
+
+
+def needs_member(device: str, part: str) -> bool:
+    """Whether an array that runs would have too few members without this one."""
+    there, name = members_in_service(device) or set(), os.path.basename(os.path.realpath(part))
+    return name in there and _too_few(device, there - {name})
+
+
+def lives_without(device: str, losses: list[set[str]]) -> list[bool]:
+    """For each of these sets of partitions, by their kernel names: whether an array keeps all its data when they are lost. An array that does not run has none now."""
+    there = members_in_service(device)
+    return [there is not None and not _too_few(device, there - lost) for lost in losses]
 
 
 def read_md_state(md_path: str) -> dict[str, Any]:
@@ -840,15 +1103,45 @@ def btrfs_usage(mountpoint: str) -> dict[str, int]:
     return {"device_size_bytes": dev_size, "used_bytes": used, "free_est_bytes": free_est}
 
 
-class AmbiguousLabelError(TranscendSysError):
+class DoubtfulDisksError(TranscendSysError):
+    """Two disks claim the same place in a pool, or one of its disks lacks what was written to the others: a person has to detach one. Or disks have changed their
+    names while the pool was started. The pool's arrays are stopped then."""
+
+
+class AmbiguousLabelError(DoubtfulDisksError):
     """More than one partition carries a label that has to name one."""
 
 
-def partlabel_path(label: str) -> str | None:
-    """Resolve the kernel device node of the one partition that carries this GPT PARTLABEL; None when none does. A
-    copied disk carries the labels and the PARTUUIDs of its original, and udev's link names whichever came last. So two
-    partitions with one label are an error, and so is an inventory that cannot be read: neither means absent, and a
-    caller that leaves absent members out must not leave these out."""
+PARTUUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def guids_on_record(state: dict[str, Any]) -> frozenset[str]:
+    """Every PARTUUID in a pool's saved state, in lower case: those of its partitions, and those that an unfinished operation has planned. Such
+    an operation may have made a partition again under its old number and label, and then only the plan has its new PARTUUID."""
+    return frozenset(PARTUUID.findall(json.dumps(state, default=str).lower()))
+
+
+def own_label(state: dict[str, Any], drive_id: str, part_num: int) -> tuple[str, frozenset[str] | None]:
+    """What partlabel_path needs to find one of the pool's own partitions: its label, and the PARTUUIDs on record. None in place of these for a
+    partition that was saved without one, as the first version of the tool did: then the label has to do."""
+    saved = [part for drive in state["drives"] if drive["drive_id"] == drive_id
+             for part in drive.get("partitions", []) if part.get("part_num") == part_num]
+    known = all(part.get("partuuid") for part in saved)
+    return f"{state['pool']}_{drive_id}_p{part_num}", (guids_on_record(state) or None) if known else None
+
+
+def is_strange(found: str | None, own: Collection[str] | None) -> bool:
+    """Whether a partition that has the label of one of the pool's own, and this PARTUUID, is another pool's. The drives of every pool are
+    counted from d0, so a disk of an earlier pool with the same name has the same labels, and so has one of such a pool on another
+    machine. A PARTUUID that is not reported proves nothing."""
+    return bool(found and own is not None and found.lower() not in own)
+
+
+def partlabel_path(label: str, own: Collection[str] | None = None) -> str | None:
+    """Resolve the kernel device node of the one partition that carries this GPT PARTLABEL; None when none does. With the PARTUUIDs that
+    the pool has on record (own, from own_label), a partition with another one is passed over. A copied disk carries the labels and
+    the PARTUUIDs of its original, and udev's link names whichever came last. So two partitions that are left are an error, and so is an
+    inventory that cannot be read: neither means absent, and a caller that leaves absent members out must not leave these out."""
     assert label and "/" not in label, "PARTLABEL must be non-empty single component"
     by_label = f"/dev/disk/by-partlabel/{label}"
     if os.path.exists(by_label):
@@ -857,11 +1150,12 @@ def partlabel_path(label: str) -> str | None:
         proc = run_cmd(["blkid", "-t", f"PARTLABEL={label}", "-o", "device"], check=False)
         found = {os.path.realpath(dev.strip()) for dev in proc.stdout.splitlines() if proc.returncode == 0 and os.path.exists(dev.strip())}
     if found:
-        listing = run_cmd(["lsblk", "--json", "--list", "--paths", "--output", "PATH,PARTLABEL"]).stdout
+        listing = run_cmd(["lsblk", "--json", "--list", "--paths", "--output", "PATH,PARTLABEL,PARTUUID"]).stdout
         try:
-            found.update(os.path.realpath(row["path"]) for row in json.loads(listing)["blockdevices"] if row.get("partlabel") == label)
+            guids = {os.path.realpath(row["path"]): row.get("partuuid") for row in json.loads(listing)["blockdevices"] if row.get("partlabel") == label}
         except (KeyError, TypeError, ValueError) as error:
             raise TranscendSysError(f"cannot check that only one partition is labeled {label}: {error!r}") from error
+        found = {path for path in found.union(guids) if not is_strange(guids.get(path), own)}
     if len(found) > 1:
         raise AmbiguousLabelError(f"{len(found)} partitions are labeled {label}: {', '.join(sorted(found))}; detach the copy")
     return found.pop() if found else None

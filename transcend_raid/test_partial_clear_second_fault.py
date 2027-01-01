@@ -9,6 +9,7 @@ import test_partial_clear as support
 import transcend_ops as ops
 import transcend_partial_clear as clear
 import transcend_remove_resume as resume
+import transcend_zone_rebuild as rezone
 from transcend_sys import TranscendSysError
 
 
@@ -63,6 +64,8 @@ class InterruptedClearFaultTests(TestCase):
         self.present = f.replace(ops, "_drive_present", Mock(return_value=True))
         f.replace(ops, "_active_md_members", f.active_members)
         self.saved = f.replace(ops, "save_state", Mock())
+        # These tests are about the removal's own repair. How reprotect goes on after its refusal is tested in test_emptied_by_remove.py.
+        f.replace(rezone, "take_over", self.left_at_that)
         f.replace(ops, "_surviving_ids_and_degraded", Mock(return_value=({"d1","d2","d3","d4"}, set())))
         self.evacuated_recovery = resume._reconcile_evacuated_zone
         self.normal = f.replace(resume, "_reconcile_registered_zone", Mock(side_effect=AssertionError("zone is evacuated")))
@@ -71,6 +74,9 @@ class InterruptedClearFaultTests(TestCase):
         self.pre = {"state": "DEGRADED", "degraded_zones": 1, "missing_zones": 0, "mounted": True,
                     "pending_remove": f.pending, "zones": []}
         f.replace(ops, "cmd_status", Mock(side_effect=lambda **_: self.post.copy() if self.degraded.called else self.pre.copy()))
+
+    def left_at_that(self, state, surviving_ids, present, save, error):
+        raise error
 
     def live_state(self, path):
         f = self.f
@@ -158,7 +164,7 @@ class InterruptedClearFaultTests(TestCase):
 
     def test_planned_clear_never_stops_or_zeros_a_known_second_fault(self):
         f = self.f
-        with self.assertRaises(TranscendSysError):
+        with self.assertRaisesRegex(TranscendSysError, " lacks one of its disks[.] .* Run reprotect: "):
             resume._clear_old_zone(f.state, f.zone, f.pending, f.active_members)
         f.stop.assert_not_called()
         f.commands.assert_not_called()
@@ -305,7 +311,7 @@ class InterruptedClearFaultTests(TestCase):
         self.degraded.side_effect = reclaim_after_release
         labels = {f"{f.state['pool']}_{m['drive_id']}_p{m['part_num']}": m["part_path"] for m in f.members}
         exists = resume.os.path.exists
-        f.replace(resume, "partlabel_path", labels.get)
+        f.replace(resume, "partlabel_path", lambda label, _own=None: labels.get(label))
         f.replace(resume.os.path, "exists", lambda path: path in f.paths or exists(path))
         with patch.object(resume, "_clear_evacuated_members") as wipe, patch.object(resume, "create_md_zone") as create:
             reason = "array was reclaimed before clearing" if reclaim == "canonical" else "holder conflicts with a live or registered array"
@@ -341,7 +347,7 @@ class InterruptedClearFaultTests(TestCase):
             return stop(device)
         f.stop.side_effect = stop_after_the_verdict_is_saved
         labels = {f"{f.state['pool']}_{m['drive_id']}_p{m['part_num']}": m["part_path"] for m in f.members}
-        f.replace(resume, "partlabel_path", labels.get)
+        f.replace(resume, "partlabel_path", lambda label, _own=None: labels.get(label))
         exists = resume.os.path.exists
         f.replace(resume.os.path, "exists", lambda path: path in f.paths or exists(path))
 

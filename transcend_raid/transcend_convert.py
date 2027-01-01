@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from transcend_math import compute_zone_usable, select_zone_geometry, zone_redundancy
+from transcend_sys import LOCK_NOTES
 
 KEY = "pending_conversion"
 
@@ -104,7 +105,5 @@ def report(state: dict[str, Any], running: bool | None) -> dict[str, Any]:
     if not state.get(KEY):
         return {KEY: None, "conversion_status": None, "conversion_in_progress": None}
     lead = f"Conversion to {state[KEY]['target']}: {progress(state)}."
-    end = {True: "A pool operation holds the lock. Check status when it finishes.",
-           None: "Cannot read the pool lock. Check for an active operation before you go on."}.get(
-        running, f"It was interrupted: {ways_on(state)}.")
+    end = LOCK_NOTES.get(running, f"It was interrupted: {ways_on(state)}.")
     return {KEY: state[KEY], "conversion_status": f"{lead} {end}", "conversion_in_progress": running}

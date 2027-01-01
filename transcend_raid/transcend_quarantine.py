@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import transcend_remove_resume as removal
-from transcend_sys import AmbiguousLabelError, MD_SYSFS, TranscendSysError, read_md_state, run_cmd
+from transcend_sys import AmbiguousLabelError, MD_SYSFS, TranscendSysError, own_label, read_md_state, run_cmd
 
 
 def _omitted(state, zone, receipt):
@@ -43,7 +43,7 @@ def current_path(state, drive, part):
     if drive.get("status") not in ("removed", "replaced"):
         return part["part_path"]
     try:
-        node = removal.partlabel_path(f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}")
+        node = removal.partlabel_path(*own_label(state, drive["drive_id"], part["part_num"]))
     except AmbiguousLabelError:
         node = None
     mark = "#detached-" + drive["drive_id"]

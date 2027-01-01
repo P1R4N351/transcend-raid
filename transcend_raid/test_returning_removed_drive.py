@@ -29,8 +29,8 @@ class CurrentPathTests(TestCase):
     def path(self, status, saved, found):
         drive = {"drive_id": "d2", "status": status} if status else {"drive_id": "d2"}
         part = {"part_num": 1, "part_path": saved}
-        with patch.object(quarantine.removal, "partlabel_path", side_effect=found.get) as lookup:
-            return quarantine.current_path({"pool": POOL}, drive, part), [call.args[0] for call in lookup.call_args_list]
+        with patch.object(quarantine.removal, "partlabel_path", side_effect=lambda label, _own=None: found.get(label)) as lookup:
+            return quarantine.current_path({"pool": POOL, "drives": []}, drive, part), [call.args[0] for call in lookup.call_args_list]
 
     def test_a_drive_the_rebind_refreshes_keeps_its_saved_path_and_is_not_looked_up(self):
         for status in ("online", "failed", None):
@@ -75,7 +75,7 @@ class ReturningRecordTests(TestCase):
         self.claim = ("/dev/md127", "old")
 
     def records(self, found):
-        with patch.object(quarantine.removal, "partlabel_path", side_effect=found.get):
+        with patch.object(quarantine.removal, "partlabel_path", side_effect=lambda label, _own=None: found.get(label)):
             return returning.records(self.state, self.zone)
 
     def occupant(self, records):
@@ -154,7 +154,7 @@ class ExcludedMemberTests(TestCase):
     def test_an_excluded_member_on_a_removed_drive_is_found_by_its_label(self):
         self.state["drives"][3]["status"] = "removed"
         self.members[3]["part_path"] = "/dev/loop4p1#detached-d3"
-        with patch.object(quarantine.removal, "partlabel_path", side_effect={f"{POOL}_d3_p1": self.live}.get) as lookup:
+        with patch.object(quarantine.removal, "partlabel_path", side_effect=lambda label, _own=None: {f"{POOL}_d3_p1": self.live}.get(label)) as lookup:
             records = returning.records(self.state, self.zone)
         paths = {m["drive_id"]: m["part_path"] for m, _ in records}
         self.assertEqual(paths, {"d1": self.members[1]["part_path"], "d3": self.live})
@@ -164,7 +164,7 @@ class ExcludedMemberTests(TestCase):
     def test_remember_still_finds_the_excluded_partitions_of_the_saved_state(self):
         self.state["drives"][3]["status"] = "removed"
         self.members[3]["part_path"] = "/dev/loop4p1#detached-d3"
-        with (patch.object(quarantine.removal, "partlabel_path", side_effect={f"{POOL}_d3_p1": self.live}.get),
+        with (patch.object(quarantine.removal, "partlabel_path", side_effect=lambda label, _own=None: {f"{POOL}_d3_p1": self.live}.get(label)),
               patch("transcend_remove_resume.btrfs_device_list", return_value=[(8, "/dev/md112")]),
               patch.object(returning.os.path, "realpath", side_effect=lambda p: "/dev/md112" if p == "/dev/md/trtest_z3" else p)):
             returning.remember(self.state, self.zone, {"md_path": "/dev/md/trtest_z3"}, self.state["pending_remove"])
@@ -207,7 +207,7 @@ class RetiredReplayTests(TestCase):
         return self.mocks.enter_context(patch.object(obj, attr, **kwargs))
 
     def replay(self, found):
-        with patch.object(quarantine.removal, "partlabel_path", side_effect=found.get):
+        with patch.object(quarantine.removal, "partlabel_path", side_effect=lambda label, _own=None: found.get(label)):
             retired.replay_retired(self.state)
 
     def test_the_slice_of_a_returned_drive_is_cleared_at_the_node_its_label_names(self):

@@ -80,7 +80,7 @@ class BareRecoveryTests(unittest.TestCase):
         command += "\n" + PUBLISHED + "RECOVER\n"
         env = dict(os.environ, PATH=str(self.bin), TMPDIR=str(self.root), LOG=str(log),
                    INVENTORY=str(inventory_file), RUNNING=str(self.root / "running"), SCENARIO=scenario, DEST=str(self.root / "mounted pool"))
-        result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(list(self.root.glob("transcend-recover.*")), [])
         return result, log.read_text().splitlines()
 

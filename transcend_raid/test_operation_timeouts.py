@@ -125,7 +125,7 @@ class OperationTimeoutTests(unittest.TestCase):
 
     def test_reshape_timeout_keeps_backup_and_retry_cannot_overwrite_it(self):
         zone = {"zone_idx": 0, "md_path": "/dev/md/test_z0", "raid_level": "raid5",
-                "usable_bytes": 4096, "members": [{"part_path": f"/dev/stub{i}"} for i in range(3)]}
+                "usable_bytes": 4096, "members": [{"drive_id": f"d{i}", "part_path": f"/dev/stub{i}"} for i in range(3)]}
         backup = self.root / "test-grow-z0.bak"
 
         def command(argv, **options):
@@ -139,7 +139,8 @@ class OperationTimeoutTests(unittest.TestCase):
                                      state_dir=str(self.root), pool="test")
 
         with patch.object(ops, "btrfs_usage", return_value={"used_bytes": 8192, "device_size_bytes": 8192}), \
-             patch.object(ops, "run_cmd", side_effect=command) as calls, \
+             patch.object(ops, "run_cmd", side_effect=command) as calls, patch.object(ops, "require_names"), \
+             patch.object(ops, "_active_md_members", return_value={f"/dev/stub{i}" for i in range(3)}), patch.object(ops, "md_member_role", return_value="spare"), \
              patch.object(ops, "wait_md_idle", side_effect=system.TranscendSysError("deadline expired")):
             with self.assertRaisesRegex(system.TranscendSysError, "preserve any reshape backup"):
                 widen()

@@ -2,7 +2,8 @@
 
 An ID is counted in the saved state before any partition label carries it. An ID that a recorded drive or a pending
 replace holds, or whose `<pool>_<id>_p<n>` labels are already on an attached disk, is skipped. A disk left labelled
-by an interrupted `add` or `replace` therefore never shares labels with the next drive.
+by an interrupted `add` or `replace`, or by an earlier pool of the same name, therefore never shares labels with the
+next drive.
 """
 from __future__ import annotations
 
@@ -25,6 +26,14 @@ def labelled_ids(pool: str, rows: list[dict[str, Any]]) -> set[str]:
         if match:
             found.add(match.group(1))
     return found
+
+
+def for_new_pool(pool: str, disks: list[str], rows: list[dict[str, Any]]) -> list[str]:
+    """IDs for the disks of a new pool, lowest first. An ID on a partition label elsewhere is skipped: a disk of an earlier pool with this
+    name may still be attached. The labels on the given disks do not count, because these disks are about to be partitioned again."""
+    taken = labelled_ids(pool, [row for row in rows if row.get("pkname") not in disks])
+    free = [f"d{number}" for number in range(len(taken) + len(disks)) if f"d{number}" not in taken]
+    return free[:len(disks)]
 
 
 def held_ids(state: dict[str, Any]) -> set[str]:

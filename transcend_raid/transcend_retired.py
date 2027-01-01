@@ -41,8 +41,9 @@ def _matches_journal_roster(state, actual, devices):
     return len(expected) == len(remaining) == len(devices) and set(devices) == expected
 
 
-def _mounted_members(state, recovered=None):
-    """A complete Btrfs roster excludes even missing devices before trusting a legacy retirement."""
+def _mounted_members(state, recovered=None, started=()):
+    """A complete Btrfs roster excludes even missing devices before trusting a legacy retirement. `started` are the arrays in which assemble has found the pool's
+    data. While a replace or an add is unfinished, those are not the arrays of the saved zones: it can have emptied one, or opened another."""
     fsid = state.get("btrfs_uuid")
     if not fsid or removal._mounted_fsid(state["mountpoint"]) != fsid:
         return None
@@ -50,7 +51,8 @@ def _mounted_members(state, recovered=None):
     devices = removal.btrfs_device_list(state["mountpoint"], strict=True)
     actual = recovered or {}
     expected = {actual.get(z["zone_idx"], os.path.realpath(z["md_path"])) for z in state["zones"]}
-    complete = len(expected) == len(state["zones"]) == len(devices) and {path for _, path in devices} == expected
+    paths = {path for _, path in devices}
+    complete = len(paths) == len(devices) and (paths == set(started) or len(expected) == len(state["zones"]) and paths == expected)
     if not devices or not (complete or (recovered is not None and _matches_journal_roster(state, actual, devices))):
         return None
     if len({devid for devid, _ in devices}) != len(devices):

@@ -25,7 +25,8 @@ import transcend_ops_ext as ext
 import transcend_relayout as planner
 import transcend_relayout_journal as journaling
 from transcend_math import compute_zone_usable, select_zone_geometry
-from transcend_sys import TranscendSysError, md_dev_path
+from transcend_rebind import left_slices
+from transcend_sys import NAMES_ADVICE, TranscendSysError, md_dev_path, takes_no_write
 
 KEY = journaling.KEY
 RETIRED = ("removed", "replaced", "failed")
@@ -99,6 +100,7 @@ def begin(state: dict[str, Any], zone: dict[str, Any], plan: dict[str, Any], hel
         raise TranscendSysError(f"cannot identify every member of zone {zone['zone_idx']}; nothing was changed")
     first = max(int(state.get("next_zone_idx", 0)), max(z["zone_idx"] for z in state["zones"]) + 1)
     pieces = _plan_pieces(state, zone, plan, parts, first)
+    helpers["require_unused_names"](pool, pieces)
     # The zone numbers are taken for good here, so a dropped split never leaves one to be given out twice.
     state["next_zone_idx"] = first + len(pieces)
     state["btrfs_uuid"] = fsid
@@ -136,10 +138,10 @@ def zone_registered(state: dict[str, Any], journal: dict[str, Any], helpers: dic
     by_id = {devid: path for path, devid in _roster(state, helpers).items()}
     remaining = journal["remaining"]
     if set(others) != set(remaining) or any(by_id.get(devid) != others[i] for i, devid in remaining.items()):
-        raise TranscendSysError(f"the other zones of {state['pool']} are not the Btrfs devices this split recorded")
+        raise TranscendSysError(f"the other zones of {state['pool']} are not the Btrfs devices this split recorded. {NAMES_ADVICE}")
     extra = sorted(path for devid, path in by_id.items() if devid not in remaining.values())
     if extra not in ([], [own]):
-        raise TranscendSysError(f"unidentified Btrfs device during the split of zone {idx}: {extra}")
+        raise TranscendSysError(f"unidentified Btrfs device during the split of zone {idx}: {extra}. {NAMES_ADVICE}")
     return bool(extra)
 
 
@@ -232,7 +234,8 @@ def _zone_array(state: dict[str, Any], journal: dict[str, Any], holder: str, nam
     """Whether an md device that holds a present slice of the evacuated zone is that zone's array and nothing more.
     An array made of the present slices alone is. md keeps the slice of a member that has failed or left until the
     array is stopped: an array that still lists such slices is the zone's only if every further slice is where a
-    member that is gone had its partition, and the array carries the UUID the journal recorded."""
+    member that is gone had its partition, and the array carries the UUID the journal recorded. An array that waits
+    can also have the old slice of a drive that was replaced and is attached again. To stop it writes nothing."""
     assert names, "an array is examined because it holds a present slice"
     extra = set(helpers["slaves"](holder)) - names
     if not extra:
@@ -246,7 +249,7 @@ def _zone_array(state: dict[str, Any], journal: dict[str, Any], holder: str, nam
             gone.update(_last_node(p["part_path"]) for p in drive["partitions"]
                         if int(p["part_num"]) == int(member["part_num"]))
     if not extra <= gone:
-        return False
+        return helpers["waits"]("/dev/" + holder) and extra - gone <= {os.path.basename(path) for path in left_slices(state)}
     try:
         return helpers["array_uuid"]("--detail", "/dev/" + holder) == journal["uuid"]
     except TranscendSysError:
@@ -257,9 +260,11 @@ def _zone_array(state: dict[str, Any], journal: dict[str, Any], holder: str, nam
 def _clear(state: dict[str, Any], journal: dict[str, Any], helpers: dict[str, Any]) -> None:
     """Stop the evacuated array and clear the md superblocks of its present members. Before anything is stopped or
     cleared, every present slice is identified, and whatever holds one must be that zone's array (_zone_array), with
-    nothing built on it, and no Btrfs device. The slice of a member that has failed or left is not written."""
+    nothing built on it, and no Btrfs device. Each slice is identified again right before it is cleared: another disk
+    can have got its name. The slice of a member that has failed or left is not written."""
     slices = _old_slices(state, journal, helpers)
-    signed = {did: _slice_signature(state, journal, member, helpers) for did, member in slices.items()}
+    for member in slices.values():
+        _slice_signature(state, journal, member, helpers)
     names = {os.path.basename(os.path.realpath(m["part_path"])) for m in slices.values()}
     used = set(_roster(state, helpers))
     holders = sorted({h for m in slices.values() for h in helpers["holders"](os.path.realpath(m["part_path"]))})
@@ -271,9 +276,12 @@ def _clear(state: dict[str, Any], journal: dict[str, Any], helpers: dict[str, An
     link = journal["old"]["md_path"]
     for holder in holders:
         helpers["stop_md_zone"](link if os.path.realpath(link) == "/dev/" + holder else "/dev/" + holder)
-    for did, member in sorted(slices.items()):
-        if signed[did] is not None:
-            helpers["run_cmd"](["mdadm", "--zero-superblock", member["part_path"]])
+    for _, member in sorted(slices.items()):
+        if _slice_signature(state, journal, member, helpers) is not None:
+            try:
+                helpers["run_cmd"](["mdadm", "--zero-superblock", member["part_path"]])
+            except TranscendSysError as error:
+                raise takes_no_write(error, "run relayout again: it splits the zone without that drive") from error
             if _slice_signature(state, journal, member, helpers) is not None:
                 raise TranscendSysError(f"an md superblock remains on {member['part_path']}")
 
@@ -343,6 +351,7 @@ def _drop_piece(state: dict[str, Any], journal: dict[str, Any], piece: dict[str,
     for did in ids:
         num = piece["slots"][did]["part_num"]
         path = ext.slice_of(state, did, num)
+        ext.require_names(state, [path])
         # Not checked: mdadm exits non-zero for a partition that carries no superblock, which is the usual case here.
         helpers["run_cmd"](["mdadm", "--zero-superblock", "--force", path], check=False)
         state["unprotected_tails"].append({"drive_id": did, "start_byte": piece["start_byte"],

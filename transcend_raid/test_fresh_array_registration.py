@@ -50,8 +50,12 @@ class FreshArrayRegistrationTests(TestCase):
         self.stub(ops, "btrfs_usage", {"used_bytes": 0, "device_size_bytes": 1024 * MIB, "free_est_bytes": 1024 * MIB})
         self.stub(ops, "btrfs_device_count", 2)
         self.stub(ops, "evacuate_btrfs_device")
-        self.stub(ops, "stop_md_zone")
-        self.witness(ops, lambda: ops._widen_existing_zone(z=self.zone, new_drive_id="d2",
+        self.stub(ops, "_drive_present", True)
+        self.stub(ops, "_active_md_members", {"/dev/member0", "/dev/member1"})
+        self.stub(ops, "md_member_role", "in_sync")
+        self.stub(ops, "stop_zone_arrays")
+        self.stub(rebind, "_partition_inventory", [])
+        self.witness(ops, lambda: ops._widen_existing_zone(state=self.state, z=self.zone, new_drive_id="d2",
                      new_part_path="/dev/member2", new_part_num=1, redundancy="sdr",
                      mountpoint="/mnt/test", state_dir="/tmp", pool="trtest"))
 
@@ -60,6 +64,7 @@ class FreshArrayRegistrationTests(TestCase):
         self.stack.enter_context(patch.object(ops, "pool_lock"))
         self.stub(ops, "_load_operational_state", self.state)
         self.stub(ops, "_is_mounted", True)
+        self.stub(ops, "_drive_present", True)
         self.stub(ops, "verify_add_zones_healthy")
         self.stub(ops, "_plan_tail_unlocks", ([dict(self.zone, member_ids=["d0", "d1"])], []))
         self.stub(ops, "write_gpt_partitions", ["/dev/second1"])

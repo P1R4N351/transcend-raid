@@ -84,7 +84,7 @@ class RecoverySubsetTests(TestCase):
         self.mock(storage, "BTRFS_SYSFS", new=self.root)
         self.mock(removal, "_mounted_fsid", return_value=FSID)
         self.mock(removal, "_verify_recovery_fs_idle")
-        self.mock(removal, "partlabel_path", side_effect=self.labels.get)
+        self.mock(removal, "partlabel_path", side_effect=lambda label, _own=None: self.labels.get(label))
         self.mock(removal, "array_uuid", side_effect=lambda probe, path: self.uuids.get(path, self.signatures.get(path)))
         self.mock(removal, "verify_remove_zone", side_effect=self.read_registered_zone)
         realpath = os.path.realpath
@@ -93,6 +93,7 @@ class RecoverySubsetTests(TestCase):
         self.mock(removal, "read_md_state", side_effect=self.postcreate_geometry)
         self.mock(removal, "wait_md_idle")
         self.mock(alias.quarantine, "_holders", side_effect=lambda path: self.holders.get(path, set()))
+        self.mock(removal, "_partition_inventory", side_effect=lambda: [{"path": os.path.realpath(path), "partuuid": guid} for path, guid in self.guids.items() if Path(path).exists()])
         self.mock(assemble, "run_cmd", side_effect=self.md_export)
         for module in (alias, removal, retired):
             self.mock(module, "run_cmd", side_effect=self.command)
@@ -108,8 +109,7 @@ class RecoverySubsetTests(TestCase):
     def command(self, args, **_kwargs):
         result = SimpleNamespace(returncode=0, stdout="", stderr="")
         if args[0] == "lsblk":
-            self.assertTrue(Path(args[-1]).exists(), args)
-            result.stdout = self.guids[args[-1]]
+            result.returncode, result.stdout = (0, self.guids[args[-1]]) if Path(args[-1]).exists() else (32, "")
         elif args[:2] == ["wipefs", "--no-act"]:
             self.assertTrue(Path(args[-1]).exists(), args)
             signed = self.signatures[args[-1]]

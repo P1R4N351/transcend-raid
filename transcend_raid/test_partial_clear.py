@@ -52,6 +52,7 @@ class PartialClearTests(unittest.TestCase):
     def install_storage_probes(self):
         self.replace(clear, "MD_SYSFS", self.kernel)
         self.mounts = self.replace(clear, "_read_mounts", Mock(return_value=set()))
+        self.replace(clear, "left_slices", Mock(return_value=set()))
         self.replace(clear.os.path, "lexists", lambda p: p == self.canonical and self.map_target is not None)
         realpath = clear.os.path.realpath
         self.replace(clear.os.path, "realpath", lambda p: self.map_target if p == self.canonical and self.map_target else realpath(p))
@@ -213,6 +214,41 @@ class PartialClearTests(unittest.TestCase):
         self.assert_refused_before_stop()
         self.identity.side_effect = TranscendSysError("wrong component MD name")
         self.assert_refused_before_stop()
+
+    def test_a_slice_can_wait_without_the_others(self):
+        """Its drive was unplugged and plugged in again after the array had been stopped. To stop what waits writes nothing."""
+        (self.disk / "slaves" / "loop13p5").unlink()
+        self.holders["/dev/loop13p5"].clear()
+        self.array_state.write_text("clean")
+        self.assertRaises(TranscendSysError, self.release)
+        self.array_state.write_text("inactive")
+        self.assertEqual(self.inspect(), (True, self.device))
+        self.release()
+        self.stop.assert_called_once_with(self.device)
+
+    def test_an_old_slice_of_a_drive_that_was_replaced_can_wait_with_them(self):
+        """The drive is attached again, and its slice still has the array's UUID. An array that runs has put such a slice out."""
+        old, listed = self.disk / "slaves" / "loop14p5", self.replace(clear, "left_slices", Mock(return_value={"/dev/loop14p5", "/dev/loop15p5"}))
+        self.assertEqual(self.inspect(), (True, self.device))
+        listed.assert_not_called()
+        old.touch()
+        for state in ("clean", "read-auto"):
+            self.array_state.write_text(state)
+            self.assert_refused_before_stop()
+        self.array_state.write_text("inactive")
+        (self.disk / "slaves" / "loop96p2").touch()
+        self.assert_refused_before_stop()
+        (self.disk / "slaves" / "loop96p2").unlink()
+        (self.disk / "slaves" / "loop12p5").unlink()
+        self.assert_refused_before_stop()
+        (self.disk / "slaves" / "loop12p5").touch()
+        self.release()
+        self.stop.assert_called_once_with(self.device)
+
+    def test_nor_does_the_link_of_a_disk_that_was_unplugged_since(self):
+        (self.disk / "slaves" / "loop14p5").symlink_to("../../../gone/loop14p5")
+        self.release()
+        self.stop.assert_called_once_with(self.device)
 
     def test_running_array_must_match_geometry_active_set_and_identity(self):
         self.array_state.write_text("clean")

@@ -43,7 +43,7 @@ class RecoveryStateTests(unittest.TestCase):
     def setUp(self):
         self.pool = "trtestswap"
         self.state = {
-            "schema": ops.STATE_SCHEMA, "mountpoint": "/unused", "pool": self.pool,
+            "schema": ops.STATE_SCHEMA, "mountpoint": "/unused", "pool": self.pool, "redundancy": "sdr",
             "drives": [
                 {"drive_id": "d0", "path": "/dev/loop0", "status": "online", "partitions": [
                     part(1, "/dev/loop0p1"), part(2, "/dev/loop0p2")]},
@@ -68,6 +68,7 @@ class RecoveryStateTests(unittest.TestCase):
         stack.enter_context(patch.object(binding, "_partition_inventory", return_value=self.rows))
         stack.enter_context(patch.object(ops, "read_md_state", return_value={"present": True}))
         stack.enter_context(patch.object(ops, "cmd_status"))
+        stack.enter_context(patch.object(ops, "_note_use"))
         stack.enter_context(patch.object(ops, "run_cmd"))
         stack.enter_context(patch.object(ops, "_resolve_zone_parts", return_value=[]))
         stack.enter_context(patch.object(ops, "assemble_owned_zone", return_value="/dev/md123"))

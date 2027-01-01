@@ -87,7 +87,7 @@ class World(rs.Kernel):
         self.attached = set(DISK.values())
         self.usage = {"used_bytes": 16 * MIB, "device_size_bytes": 300 * MIB, "free_est_bytes": 280 * MIB}
         self.fsid, self.sticky = FSID, set()
-        self.saves = []
+        self.saves, self.taken = [], set()
         assert set(self.tables) == set(DISK.values()) and len(self.devids) == len(self.used), "the fake pool is whole"
         assert all(self.partition_id(POOL, m) for z in state["zones"] for m in z["members"]), "every member is on its disk"
         ops.save_state(tmp, POOL, state)
@@ -192,7 +192,15 @@ class World(rs.Kernel):
                 "btrfs_device_list": self.devices, "mounted_fsid": lambda mnt: self.fsid,
                 "array_uuid": lambda op, name: self.arrays[name]["uuid"], "partition_id": self.partition_id,
                 "member_md": self.signed.get, "holders": self.holders, "slaves": self.slaves, "evacuate": self.evacuate,
-                "stop_md_zone": self.stop, "run_cmd": self.run, "ensure_tail_partition": ops._ensure_tail_partition}
+                "waits": lambda device: self.arrays[device].get("inactive", False),
+                "stop_md_zone": self.stop, "run_cmd": self.run, "ensure_tail_partition": ops._ensure_tail_partition,
+                "require_unused_names": self.unused}
+
+    def unused(self, pool, pieces):
+        """The check for names that other arrays have: self.taken holds the numbers of the zones that would get one."""
+        found = self.taken & {piece["zone_idx"] for piece in pieces}
+        if pool != POOL or found:
+            raise TranscendSysError(f"{pool}: the names of zones {sorted(found)} are taken")
 
     # The saved state.
     def load(self):
@@ -228,6 +236,7 @@ class World(rs.Kernel):
         super().patches(stack)
         self.real_save = ops.save_state
         for target, name, fake in (
+                (rs.system, "MD_SYSFS", rs.system.Path("/dev/null")),  # never the arrays of the machine that runs the tests
                 (rebind, "_partition_inventory", self.inventory), (ops, "_relayout_helpers", self.helpers),
                 (ops, "_is_mounted", lambda mnt: True), (ops, "_drive_present", lambda path: path in self.attached),
                 (ops, "btrfs_usage", lambda mnt: dict(self.usage)), (ops, "save_state", self.save),
@@ -315,6 +324,9 @@ class UninterruptedSplitTests(SplitCase):
         gained = sum(z["usable_bytes"] for z in state["zones"]) - sum(z["usable_bytes"] for z in pool_state()["zones"])
         self.assertEqual(gained, planner.next_split(pool_state())["gain_bytes"])
         self.assertGreater(gained, 0)
+
+    def test_the_model_gives_the_split_exactly_what_the_program_gives_it(self):
+        self.assertEqual(self.world().helpers().keys(), ops._relayout_helpers().keys())
 
     def test_the_steps_run_in_order_and_each_phase_is_saved_before_the_next_step(self):
         world = self.world()
@@ -519,6 +531,17 @@ class StartGuardTests(SplitCase):
                 world.fsid = fsid
                 self.assert_refused(world, "is not the filesystem of trtest80")
 
+    def test_a_name_that_another_array_has_stops_the_start(self):
+        done = self.world()
+        done.relayout()
+        pieces = {z["zone_idx"] for z in done.load()["zones"]} - {z["zone_idx"] for z in self.world().load()["zones"]}
+        self.assertEqual(len(pieces), 2)
+        for idx in sorted(pieces):
+            with self.subTest(idx=idx):
+                world = self.world()
+                world.taken = {idx}
+                self.assert_refused(world, rf"^{POOL}: the names of zones \[{idx}\] are taken$")
+
     def test_a_state_without_zone_offsets_stops_the_start(self):
         world = self.world()
         state = world.load()
@@ -699,6 +722,22 @@ class ClearGuardTests(SplitCase):
         self.assertEqual(world.load()[KEY]["phase"], "evacuated")
         self.assertNotIn(["sfdisk", "--delete", "/dev/loop1", "2"], world.commands)
 
+    def test_a_drive_that_takes_no_write_is_told(self):
+        """Unplugged, it is a drive like any other that is lost in the middle: the split goes on without it."""
+        world = self.evacuated()
+        clears = world.run
+
+        def fails(argv, **how):
+            if argv == ["mdadm", "--zero-superblock", "/dev/loop1p2"]:
+                raise TranscendSysError("command failed (rc=1): mdadm: Could not zero superblock on /dev/loop1p2")
+            return clears(argv, **how)
+        with mock.patch.object(world, "run", side_effect=fails), self.assertRaisesRegex(
+                TranscendSysError, "^command failed .* Could not zero superblock on /dev/loop1p2[.] Its drive may have failed: .* unplug that drive and run relayout again: .* without that drive[.] Do not unplug it if "):
+            world.relayout()
+        self.assertEqual(world.load()[KEY]["phase"], "evacuated")
+        world.relayout()
+        self.assert_consistent(world)
+
     def test_a_half_cleared_zone_parked_by_udev_is_stopped_and_cleared(self):
         world = self.evacuated()
         whole = World(pool_state(), tempfile.mkdtemp(dir=self.dir.name))
@@ -710,6 +749,22 @@ class ClearGuardTests(SplitCase):
         world.relayout()
         self.assertIn(["mdadm", "--stop", "/dev/md127"], world.commands)
         self.assert_consistent(world)
+
+    def test_an_old_slice_of_a_drive_that_was_replaced_can_wait_with_what_is_left(self):
+        """The drive is attached again, and its slice still has the array's UUID. An array that runs has put such a slice out, and one that holds anything else is not touched."""
+        for waits, slices, refused in ((True, {"/dev/loop9p1"}, False), (False, {"/dev/loop9p1"}, True), (True, set(), True)):
+            with self.subTest(waits=waits, slices=slices), mock.patch.object(run, "left_slices", return_value=slices):
+                world = self.evacuated()
+                world.signed.pop("/dev/loop1p2")
+                world.power_cycle(auto=True)
+                world.arrays["/dev/md127"].update(inactive=waits)
+                world.arrays["/dev/md127"]["members"]["/dev/loop9p1"] = "in_sync"
+                if refused:
+                    self.assert_untouched(world, "holds a slice of the evacuated zone 1 and is not that zone's array")
+                    continue
+                world.relayout()
+                self.assertIn(["mdadm", "--stop", "/dev/md127"], world.commands)
+                self.assert_consistent(world)
 
 
 class TableTests(SplitCase):
@@ -866,6 +921,161 @@ class LostDriveTests(SplitCase):
         self.assertEqual(survivors.call_count, 1, "only reprotect's own look at the zones")
 
 
+class SwappedWorld(World):
+    """While the command runs, a drive of the pool is unplugged, and a disk that is not the pool's gets its name. `written` lists what is changed on that disk."""
+
+    # The numbers of its partitions, and whether it has free space where the split makes one. None: it has no partition table.
+    KINDS = {"full": (range(1, 9), False), "one partition": ((1,), True), "other numbers": ((7,), True), "empty table": ((), True), "no table": ((), None)}
+
+    def __init__(self, state, tmp):
+        super().__init__(state, tmp)
+        self.other, self.when, self.written = None, None, []
+
+    def swap_after(self, nth, did, kind):
+        self.when = (nth, did, kind)
+
+    def ran(self, argv):
+        super().ran(argv)
+        if self.when and self.other is None and len(self.commands) == self.when[0]:
+            _, did, kind = self.when
+            self.lose(did)
+            self.other, (numbers, self.free) = DISK[did], self.KINDS[kind]
+            self.kept = (self.tables[self.other], {p: self.signed.pop(p) for p in list(self.signed) if self.foreign(p)})
+            self.tables[self.other] = {part_path(self.other, n): f"foreign-{n}" for n in numbers}
+            self.lag.pop(self.other, None)
+            self.attached.add(self.other)
+
+    def foreign(self, node):
+        return self.other is not None and node.startswith(self.other + "p")
+
+    def swap_back(self, attached):
+        """The other disk is unplugged, and the drive is attached again, or stays away."""
+        disk, did = self.other, self.when[1]
+        self.tables[disk], signed = self.kept
+        self.signed.update(signed)
+        self.when = self.other = None
+        self.attached.discard(disk)
+        if attached:
+            self.attached.add(disk)
+            self.arrays[md(0)]["members"][part_path(DISK[did], 1)] = "in_sync"
+
+    def inventory(self):
+        rows = super().inventory()
+        for row in rows:
+            if self.foreign(row["path"]):
+                row.update(partlabel=None, partuuid=self.tables[self.other][row["path"]])
+        return rows
+
+    def run(self, argv, check=True, **kw):
+        if argv[:2] == ["mdadm", "--zero-superblock"] and argv[-1] in self.tables.get(self.other, {}):
+            self.written.append(f"cleared {argv[-1]}")
+        return super().run(argv, check=check, **kw)
+
+    def create(self, name, level, parts, **kw):
+        found = [p for p in parts if self.foreign(p)]
+        if any(p not in self.tables[self.other] for p in found):
+            raise TranscendSysError(f"mdadm: cannot open {found[0]}: No such file or directory")
+        self.written += [f"an array on {p}" for p in found]
+        return super().create(name, level, parts, **kw)
+
+    def gpt(self, disk):
+        if disk == self.other and self.free is None:
+            raise TranscendSysError(f"sfdisk: {disk}: does not contain a recognized partition table")
+        return super().gpt(disk)
+
+    def append(self, disk, num, start, span, **kw):
+        if disk == self.other:
+            if not self.free:
+                raise TranscendSysError("sfdisk: Failed to add partition: Numerical result out of range")
+            self.written.append(f"a new partition on {disk}")
+        return super().append(disk, num, start, span, **kw)
+
+    def delete(self, disk, num):
+        if disk == self.other:
+            if part_path(disk, num) not in self.tables[disk]:
+                raise TranscendSysError(f"sfdisk: {disk}: partition {num} doesn't exist")
+            self.written.append(f"partition {num} of {disk} deleted")
+        super().delete(disk, num)
+
+
+class AnotherDiskTests(SplitCase):
+    """md and Btrfs work for hours on a split. Meanwhile Linux can give the name of a drive that was unplugged to another disk."""
+
+    def ends(self, nth, did, kind, lost=None):
+        world = SwappedWorld(pool_state(), tempfile.mkdtemp(dir=self.dir.name))
+        if lost:
+            self.assertTrue(world.killed(2))
+            world.lose(lost)
+        world.swap_after(len(world.commands) + nth, did, kind)
+        try:
+            world.relayout()
+            return world, None
+        except TranscendSysError as error:
+            return world, str(error)
+
+    def test_nothing_is_written_to_it_at_any_moment(self):
+        """Also not when too few drives are left for a piece, so that their partitions become tails."""
+        said = set()
+        for did, kind, lost in [(did, kind, None) for did in DISK for kind in SwappedWorld.KINDS] + [("d0", "full", "d1"), ("d2", "full", "d1")]:
+            for nth in range(1, 33):
+                world, error = self.ends(nth, did, kind, lost)
+                with self.subTest(did=did, kind=kind, lost=lost, nth=nth):
+                    self.assertEqual(world.written, [])
+                    said.add((error or "it ended").split(" now than when the command began: ")[0].replace(DISK[did], "DISK"))
+        self.assertLessEqual({"it ended", "DISK is another disk", "DISKp1 is another partition", "DISKp2 is no longer the partition zone 1 had on " + "d0"}, said)
+
+    def test_each_slice_is_looked_at_right_before_it_is_cleared(self):
+        """Two drives are too few for a zone of a pool with double redundancy. So the slices of both become tails."""
+        done, state = mock.Mock(), {"pool": POOL, "redundancy": "ddr", "unprotected_tails": []}
+        piece = {"zone_idx": 3, "start_byte": 0, "span_bytes": MIB, "slots": {"d0": {"part_num": 3}, "d1": {"part_num": 2}}}
+        with mock.patch.multiple(run.ext, require_names=done.look, slice_of=lambda _state, did, num: part_path(DISK[did], num)):
+            run._drop_piece(state, {"done": []}, piece, ["d0", "d1"], {"run_cmd": done.run})
+        self.assertEqual(done.mock_calls, [call for path in ("/dev/loop1p3", "/dev/loop2p2") for call in (mock.call.look(state, [path]),
+                                                                                                          mock.call.run(["mdadm", "--zero-superblock", "--force", path], check=False))])
+
+    def test_the_command_ends_the_split_when_it_is_run_again(self):
+        for did in DISK:
+            for nth in (1, 2, 4, 7):  # the zone is empty, stopped, cleared, and the first table has changed
+                for attached in (True, False):
+                    with self.subTest(did=did, nth=nth, attached=attached):
+                        world, error = self.ends(nth, did, "one partition")
+                        self.assertIsNotNone(error)
+                        world.swap_back(attached)
+                        world.relayout()
+                        state = world.load()
+                        self.assertIsNone(state.get(KEY))
+                        self.assertEqual(state["zones"][1]["raid_level"], "raid5" if attached else "raid1")
+                        self.assertEqual(world.used, {z["md_path"] for z in state["zones"]})
+
+    def test_a_disk_is_the_drive_when_it_has_one_of_the_partitions_on_record(self):
+        for saved, there, fits in ((["g1", "g2"], ["g1", "g2"], True), (["g1", "G2"], ["g2", "x"], True), (["g1"], ["x"], False), (["g1"], [], False),
+                                   ([], [], True), ([], ["x"], False), (["g1", None], ["x"], True)):
+            drive = {"path": "/dev/loop1", "partitions": [{"part_num": n, "partuuid": guid} for n, guid in enumerate(saved, start=1)]}
+            with self.subTest(saved=saved, there=there), mock.patch.object(ops, "gpt_partuuids", return_value={f"/dev/loop1p{n}": guid for n, guid in enumerate(there)}):
+                try:
+                    ops._require_drive(drive)
+                    self.assertTrue(fits)
+                except TranscendSysError as error:
+                    self.assertFalse(fits, str(error))
+                    self.assertRegex(str(error), "^/dev/loop1 is another disk now than when the command began: .* Run the command again")
+
+    def test_what_is_not_on_record_proves_nothing(self):
+        """A pool of an old version can lack GUIDs. And a drive that was in this zone only has an empty table for a moment."""
+        world = self.world()
+        state = world.load()
+        del state["drives"][0]["partitions"][0]["partuuid"]
+        ops.save_state(world.tmp, POOL, state)
+        world.relayout()
+        self.assertIsNone(world.load().get(KEY))
+        drive = {"drive_id": "d0", "path": "/dev/loop9", "partitions": [dict(part("d0", 2, Z1, None), part_path="/dev/loop9p2", partuuid="GUID-D0-2")]}
+        world.tables["/dev/loop9"] = {"/dev/loop9p2": "guid-d0-2"}
+        world.attached.add("/dev/loop9")
+        with ExitStack() as stack:
+            world.patches(stack)
+            ops._ensure_tail_partition(drive, Z1[0], 64 * MIB, POOL, plan={"part_num": 1, "partuuid": "NEW", "delete": [(2, "GUID-D0-2")]})
+        self.assertEqual(world.tables["/dev/loop9"], {"/dev/loop9p1": "new"})
+
+
 class GateTests(SplitCase):
     def pending(self, kill=4):
         world = self.world()
@@ -888,14 +1098,14 @@ class GateTests(SplitCase):
         self.assertEqual(state[KEY]["zone_idx"], 1)
 
     def test_a_split_does_not_start_while_another_operation_is_pending(self):
-        for key, value in (("pending_remove", {"drive_id": "d2", "zone_idx": None}), ("pending_reclaim", {"zone_idx": 0})):
+        for key, value, why in (("pending_remove", {"drive_id": "d2", "zone_idx": None}, "^pending drive removal"), ("pending_reclaim", {"zone_idx": 0}, "^a repair of zone 0 is unfinished: run reprotect first")):
             with self.subTest(key):
                 world = self.world()
                 state = dict(world.load(), **{key: value})
                 with ExitStack() as stack:
                     world.patches(stack)
                     world.real_save(world.tmp, POOL, state)
-                    with self.assertRaisesRegex(TranscendSysError, "pending"):
+                    with self.assertRaisesRegex(TranscendSysError, why):
                         ops.cmd_relayout(pool=POOL, state_dir=world.tmp, loop_only=True)
                 self.assertEqual(world.commands, [])
 

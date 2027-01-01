@@ -7,7 +7,7 @@ HEADROOM = '    if usage["used_bytes"] > int(remaining * margin) or usage["free_
 ENOSPC_RAISE = '        if not last.endswith(ENOSPC) or not zone_registered(state, journal, helpers):\n            raise'
 HOLDER = ('        if (not holder.startswith("md") or "/dev/" + holder in used or helpers["holders"]("/dev/" + holder)\n'
           '                or not _zone_array(state, journal, holder, names, helpers)):')
-GONE = '    if not extra <= gone:\n        return False'
+GONE = '    if not extra <= gone:\n        return helpers["waits"]'
 UNREADABLE = "        # An array that cannot be identified is not taken for the zone's array.\n        return False"
 PART_SAVE = '                ext._drop_claimed_tails(state, dict(piece, member_ids=[did]))\n                save()'
 DRIVE_CHECK = ('        assert all(did not in piece["slots"] or did in _ready(state, piece, helpers) '
@@ -15,6 +15,7 @@ DRIVE_CHECK = ('        assert all(did not in piece["slots"] or did in _ready(st
                '            f"{did} carries every partition the split planned for it"')
 BOOT_PIECE = ('        if device and removal.array_uuid("--detail", device) == piece["md_uuid"] and '
               '_carries_pool_fs(state, device):')
+TABLE_FITS = '    if (saved or found) and found.isdisjoint(saved):'
 STATUS_VIEW = '    view = relayout_view(state) if pool_state == "PROTECTED" and not pending else None'
 
 RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
@@ -87,8 +88,8 @@ RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
      '        if (not holder.startswith("md") or "/dev/" + holder in used\n'
      '                or not _zone_array(state, journal, holder, names, helpers)):', True),
     # A member of the evacuated zone that failed or left while that zone's array was assembled.
-    ("clear_stops_the_zones_array_that_still_lists_a_gone_member", RUN, GONE, '    if extra:\n        return False', True),
-    ("only_a_gone_members_slice_may_stay_in_the_zones_array", RUN, GONE, '    if False:\n        return False', True),
+    ("clear_stops_the_zones_array_that_still_lists_a_gone_member", RUN, GONE, '    if extra:\n        return helpers["waits"]', True),
+    ("only_a_gone_members_slice_may_stay_in_the_zones_array", RUN, GONE, '    if False:\n        return helpers["waits"]', True),
     ("a_gone_members_slice_needs_the_zones_uuid", RUN,
      '        return helpers["array_uuid"]("--detail", "/dev/" + holder) == journal["uuid"]', '        return True', True),
     ("an_array_that_cannot_be_identified_is_not_the_zones", RUN, UNREADABLE,
@@ -159,7 +160,7 @@ RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
     ("status_plans_no_split_while_one_is_pending", OPS, STATUS_VIEW,
      '    view = relayout_view(state) if pool_state == "PROTECTED" else None', True),
     ("status_reports_the_pending_split", OPS,
-     '    return {"relayout": view, **relayout_journal.report(state)}', '    return {"relayout": view}', True),
+     '    return {"relayout": view, **relayout_journal.report(state, running)}', '    return {"relayout": view}', True),
     ("scrub_waits_for_a_split", OPS,
      '    if state.get(relayout_journal.KEY):\n        raise TranscendSysError(relayout_journal.refusal(state))\n    mountpoint = state["mountpoint"]',
      '    mountpoint = state["mountpoint"]', True),
@@ -195,6 +196,17 @@ RELAYOUT_RUN_MUTATIONS: list[tuple[str, str, str, str, bool]] = [
      '        if device and removal.array_uuid("--detail", device) == piece["md_uuid"]:', True),
     ("boot_offers_only_wiped_pieces", "transcend_relayout_journal.py",
      'if piece.get("phase") == "wiped"]', 'if piece.get("phase")]', True),
+    # Another disk gets the name of a drive.
+    ("split_looks_again_before_it_clears_a_slice", RUN,
+     '        if _slice_signature(state, journal, member, helpers) is not None:\n            try:', '        if True:\n            try:', True),
+    ("split_looks_again_before_it_makes_tails", RUN, '        ext.require_names(state, [path])\n', '', True),
+    ("split_looks_again_before_each_of_them", RUN, '        ext.require_names(state, [path])\n', '        if did == ids[0]:\n            ext.require_names(state, [path])\n', True),
+    ("table_of_another_disk_loses_no_partition", OPS, '        _require_drive(drive_rec)\n        delete_gpt', '        delete_gpt', True),
+    ("table_of_another_disk_gets_no_partition", OPS, '        _require_drive(drive_rec)\n        p_path = append', '        p_path = append', True),
+    ("table_can_be_empty_when_the_drive_has_nothing_left", OPS, TABLE_FITS, '    if found.isdisjoint(saved):', True),
+    ("table_that_is_empty_is_no_drive_with_partitions", OPS, TABLE_FITS, '    if found and found.isdisjoint(saved):', True),
+    ("table_record_without_guids_proves_nothing", OPS, '    if not all(saved):\n        return\n    found', '    found', True),
+    ("table_guids_are_compared_in_one_case", OPS, '    saved = [str(part.get("partuuid") or "").lower() for', '    saved = [str(part.get("partuuid") or "") for', True),
     # The planner's block.
     ("relayout_blocks_a_zone_with_recovery_records", "transcend_relayout.py",
      '        elif _has_records(state, zone_by_idx[plan["zone_idx"]]):', '        elif False:', True),

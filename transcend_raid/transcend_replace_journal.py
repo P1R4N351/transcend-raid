@@ -14,7 +14,7 @@ import json
 from typing import Any
 
 from transcend_math import GPT_HEAD_BYTES, usable_span
-from transcend_sys import TranscendSysError, part_path, run_cmd
+from transcend_sys import LOCK_NOTES, TranscendSysError, own_label, part_path, run_cmd
 
 KEY = "pending_replace"
 ADD_KEY = "pending_add"
@@ -57,19 +57,41 @@ def refusal(state: dict[str, Any]) -> str:
     return f"pending {describe(journal)}; finish it with `{command(state, journal)}`, or {_elsewhere(journal)}"
 
 
-def advice(state: dict[str, Any], which: str = "replace") -> str | None:
-    """The status line for a pending replace (or, with which="add", a pending add)."""
+def advice(state: dict[str, Any], which: str = "replace", running: bool | None = False) -> str | None:
+    """The status line for a pending replace (or, with which="add", a pending add). `running` says whether a command holds the
+    pool's lock, None if that cannot be told."""
     journal = state.get(KEYS[which])
     if not journal:
         return None
-    return (f"The {describe(journal)} stopped after {len(journal['done'])} of {len(journal['steps'])} zone steps. "
-            f"Run `{command(state, journal)}` to finish it, or {_elsewhere(journal)}.")
+    progress = f"{len(journal['done'])} of {len(journal['steps'])} zone steps"
+    if running is False:
+        return (f"The {describe(journal)} stopped after {progress}. "
+                f"Run `{command(state, journal)}` to finish it, or {_elsewhere(journal)}.")
+    return f"The {describe(journal)} has finished {progress}. {LOCK_NOTES[running]}"
 
 
-def report(state: dict[str, Any]) -> dict[str, Any]:
-    """The status fields for a pending replace or add."""
-    return {"pending_replace": state.get(KEY), "replace_status": advice(state),
-            "pending_add": state.get(ADD_KEY), "add_status": advice(state, "add")}
+def report(state: dict[str, Any], running: bool | None = False) -> dict[str, Any]:
+    """The status fields for a pending replace or add. The two ..._in_progress are None when there is none."""
+    found: dict[str, Any] = {}
+    for which, key in KEYS.items():
+        journal = state.get(key)
+        found.update({key: journal, f"{which}_status": advice(state, which, running),
+                      f"{which}_in_progress": running if journal else None})
+    return found
+
+
+def rebuilt_zones(state: dict[str, Any], *phases: str) -> list[int]:
+    """The zones whose arrays the pending replace or add builds again, wider, as far as they are in one of these sub-steps. When another disk goes on
+    with it, all steps are gone through once more, so that several zones can be in the last one."""
+    journal = pending(state) or {}
+    return [step["zone_idx"] for step in journal.get("steps", [])[:MAX_STEPS] if step["zone_idx"] not in journal["done"]
+            and (step.get("widen") or {}).get("path") == "recreate" and step["widen"].get("phase") in phases]
+
+
+def emptied_zone(state: dict[str, Any]) -> int | None:
+    """The zone that the pending replace or add has emptied to build its array again, wider. Until the array is a Btrfs device
+    again it holds no pool data, whether it is gone, being built or complete."""
+    return next(iter(rebuilt_zones(state, "evacuated", "created")), None)
 
 
 def begin(state: dict[str, Any], *, old_id: str | None, new_id: str, target: dict[str, Any],
@@ -116,6 +138,18 @@ def retarget(journal: dict[str, Any], *, new_id: str, target: dict[str, Any], pa
             tail["drive_id"] = new_id
 
 
+def made_again(state: dict[str, Any]) -> dict[str, list[str]]:
+    """For the sub-steps of a widening or an opening whose array is made again, with the new disk: no earlier disk has a slice of that array, whatever is on it."""
+    return {"made_without": list((pending(state) or {}).get("previous_ids", []))}
+
+
+def _have_slices(journal: dict[str, Any], step: dict[str, Any]) -> set[str]:
+    """The disks of this replace or add that can have a slice in the array of the step's zone: the new one, and each earlier one unless the array was made again
+    since then."""
+    progress = step.get("widen") or step.get("open") or {}
+    return {journal["new_id"], *journal.get("previous_ids", [])} - set(progress.get("made_without", ()))
+
+
 def boot_parts(state: dict[str, Any], find_label: Any, read_partuuid: Any) -> dict[int, list[str]]:
     """Slices of this replace's disks that a zone's array can hold before the replace recorded them, by zone. A slice
     counts only when its label names the drive ID and its partition GUID is the one this replace wrote; assembly still
@@ -131,10 +165,49 @@ def boot_parts(state: dict[str, Any], find_label: Any, read_partuuid: Any) -> di
     found: dict[int, list[str]] = {}
     for step in journal["steps"][:MAX_STEPS]:
         for (did, num), guid in sorted(written.items()):
-            path = find_label(f"{state['pool']}_{did}_p{num}") if num == step["part_num"] else None
+            path = find_label(*own_label(state, did, num)) if num == step["part_num"] and did in _have_slices(journal, step) else None
             if path and (read_partuuid(path) or "").lower() == guid.lower():
                 found.setdefault(step["zone_idx"], []).append(path)
     return found
+
+
+def _open_step(state: dict[str, Any], zone: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The journal of an unfinished replace or add, and its step that still has to give this zone a slice. None when there is none. A zone that it is opening gets
+    all its slices at once. One that it has opened gets another one when it goes on with another disk."""
+    there = any(saved["zone_idx"] == zone["zone_idx"] for saved in state.get("zones", []))
+    for journal in filter(None, (state.get(key) for key in KEYS.values())):
+        for step in journal["steps"][:MAX_STEPS]:
+            if step["zone_idx"] == zone["zone_idx"] and step["zone_idx"] not in journal["done"] and (there or step["kind"] != "unlock"):
+                return journal, step
+    return None
+
+
+def with_joining(state: dict[str, Any], zone: dict[str, Any]) -> dict[str, Any]:
+    """The zone, with the slices that an unfinished replace or add has for it beside those that it lists.
+
+    md gets the slice of the new disk first, and the zone lists it when md has filled it. That can take days. When the command is killed meanwhile, or the
+    machine restarts, md goes on by itself: then the new disk is in service, and the replaced drive is not, until someone runs the command again. A step that
+    is not done still finds its place by what the zone lists. So the list stays as it is, and whoever has to know the slices of the array asks here."""
+    found = _open_step(state, zone)
+    if not found:
+        return zone
+    journal, step = found
+    new = _have_slices(journal, step) - {member["drive_id"] for member in zone["members"]}
+    joining = [{"drive_id": drive["drive_id"], "part_path": part["part_path"], "part_num": part["part_num"]} for drive in state.get("drives", [])
+               if drive["drive_id"] in new for part in drive["partitions"] if part["part_num"] == step["part_num"]]
+    return dict(zone, members=[*zone["members"], *joining])
+
+
+def rivals(state: dict[str, Any], zone: dict[str, Any]) -> list[dict[str, Any]]:
+    """The slices that an unfinished replace or add has for one place in this zone's array, the last one first: that of the new disk, those of its earlier disks,
+    and that of the replaced drive."""
+    found = _open_step(state, zone)
+    if not found:
+        return []
+    journal = found[0]
+    order = [journal.get("new_id"), *reversed(journal.get("previous_ids", [])), journal.get("old_id")]
+    members = {member["drive_id"]: member for member in with_joining(state, zone)["members"]}
+    return [members[did] for did in order if did in members]
 
 
 def occupant(zone: dict[str, Any], journal: dict[str, Any], step_kind: str) -> str | None:

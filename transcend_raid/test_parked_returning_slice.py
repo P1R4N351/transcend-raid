@@ -84,7 +84,7 @@ class Parked(unittest.TestCase):
             (self.tmp / "class" / slave / "start").write_text(f"{start}\n")
             (self.tmp / "class" / slave / "size").write_text(f"{size}\n")
         for target, name, value in ((retired, "MD_SYSFS", self.tmp / "block"), (alias, "CLASS_BLOCK", self.tmp / "class"),
-                                    (alias, "_partuuid", self.guids.get), (alias, "partlabel_path", self.labels.get),
+                                    (alias, "_partuuid", self.guids.get), (alias, "partlabel_path", lambda label, _own=None: self.labels.get(label)),
                                     (alias.removal, "_member_md", self.uuids.get),
                                     (alias.quarantine, "_holders", lambda path: set(self.holders.get(path, set())))):
             stack.enter_context(mock.patch.object(target, name, value))

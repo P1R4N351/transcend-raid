@@ -10,12 +10,12 @@ from transcend_sys import TranscendSysError, read_md_state
 
 
 def _missing_slot(state, receipt, zone):
-    """Identify the displaced drive from the receipt or a unique older saved zone assignment."""
+    """Identify the displaced drive from the receipt or a unique older saved zone assignment. The receipt is enough: a drive that another zone still lists is not saved as failed."""
     slot = receipt.get("displaced")
     candidates = []
     for drive in state["drives"]:
         did = drive["drive_id"]
-        if did in receipt["parts"] or drive.get("status") not in ("removed", "failed"):
+        if did in receipt["parts"] or slot is None and drive.get("status") not in ("removed", "failed"):
             continue
         for part in drive["partitions"]:
             if (part.get("zone_idx") == zone["zone_idx"] and part["start_byte"] == zone["start_byte"]
@@ -35,7 +35,7 @@ def _rebind_displaced(state, old_id, target, active_fn, loop_only):
     matches_path = (target.startswith("/dev/") and "#detached-" not in drive["path"]
                     and os.path.realpath(target) == os.path.realpath(drive["path"]))
     if target != old_id and not matches_path:
-        raise TranscendSysError("replace requires the original displaced drive")
+        raise TranscendSysError(f"replace {old_id} first: an unfinished repair was filling its place")
     candidates = {os.path.realpath(p["part_path"]) for p in drive["partitions"]
                   if "#detached-" not in p["part_path"]}
     if candidates and any(candidates & active_fn(z["md_path"], strict=True) for z in state["zones"]):
@@ -139,7 +139,7 @@ def restore_for_replace(state, old_target, active_fn, loop_only, *, expected=Non
     receipt = verified["pending_reclaim"]
     fallback = receipt.get("fallback") or {}
     if fallback.get("phase") != "evacuate" or fallback.get("recovery_uuid") or verified.get("pending_remove"):
-        raise TranscendSysError("pending released-slice recovery; run reprotect first")
+        raise TranscendSysError(reclaim.refusal(state))
     zone = next(z for z in verified["zones"] if z["zone_idx"] == receipt["zone_idx"])
     drive, part = _missing_slot(verified, receipt, zone)
     old_id = drive["drive_id"]

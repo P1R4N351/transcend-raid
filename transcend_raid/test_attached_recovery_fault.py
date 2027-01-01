@@ -23,7 +23,7 @@ class AttachedFaultTests(TestCase):
         self.target = {"zone_idx":2,"md_path":self.md,"members":self.members,"raid_devices":4,"raid_level":"raid5"}
         self.journal = {"uuid":"original","new_uuid":"planned","recovery_uuid":"committed","recovery_member_ids":self.ids.copy()}
         self.mark = {"uuid":"committed","drive_id":"d2"}
-        self.state = {"zones":[self.target],"pool":"trtest","mountpoint":"/mnt/trtest"}
+        self.state = {"zones":[self.target],"drives":[],"pool":"trtest","mountpoint":"/mnt/trtest"}
         self.live = {"present":True,"real_dev":self.real,"raid_disks":4,"level":"raid5","degraded":1,"sync_action":"idle"}
         self.paths = {m["part_path"] for m in self.members}
         self.active = self.paths-{"/dev/d2"}

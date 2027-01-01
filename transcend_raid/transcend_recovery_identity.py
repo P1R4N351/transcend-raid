@@ -2,7 +2,7 @@
 import os
 
 import transcend_quarantine as quarantine
-from transcend_sys import SETTLE_UDEV, TranscendSysError, _read_mounts
+from transcend_sys import SETTLE_UDEV, TranscendSysError, _read_mounts, own_label
 
 
 def target_for_receipt(state, zone, pending):
@@ -142,8 +142,8 @@ def _has_working_sibling(state, zone, did, active_members):
                 continue
             path = os.path.realpath(member["part_path"])
             live = removal.read_md_state(sibling["md_path"])
-            label = f"{state['pool']}_{did}_p{member['part_num']}"
-            if (live["present"] and removal.partlabel_path(label) == path and quarantine._holders(path) == {os.path.basename(live["real_dev"])}
+            if (live["present"] and removal.partlabel_path(*own_label(state, did, member["part_num"])) == path
+                    and quarantine._holders(path) == {os.path.basename(live["real_dev"])}
                     and path in active_members(live["real_dev"], strict=True)
                     and quarantine._sync_slots(live["real_dev"], {path}, live["raid_disks"])):
                 return True

@@ -6,7 +6,9 @@ import os
 import time
 from typing import Any
 
+import transcend_service_record as service
 from transcend_math import MAX_PARTITIONS
+from transcend_rebuild_alias import strange_array
 from transcend_sys import (
     operation_timeout_seconds,
     TranscendSysError,
@@ -15,6 +17,7 @@ from transcend_sys import (
     part_path,
     partlabel_path,
     run_cmd,
+    running_arrays_holding,
     stop_leftovers,
     stop_md_zone,
 )
@@ -54,57 +57,69 @@ def _owned_drive_partitions(pool: str, drive: dict[str, Any]) -> list[tuple[int,
     return owned
 
 
-def _wipe_owned_signatures(targets: list[tuple[dict[str, Any], list[tuple[int, str]]]]) -> None:
-    """Stop leftovers and clear all owned partition signatures before any GPT write triggers udev."""
+def _still_owned(pool: str, drive: dict[str, Any], pnum: int) -> bool:
+    """Whether the drive's name still leads to this partition of the pool. Stopping the arrays and working through the partitions before it takes a while, and another
+    disk can have got the name since."""
+    try:
+        return pnum in dict(_owned_drive_partitions(pool, drive))
+    except TranscendSysError:
+        return False  # the drive is gone, or the disk that has its name now has no partition table
+
+
+def _wipe_owned_signatures(pool: str, targets: list[tuple[dict[str, Any], list[tuple[int, str]]]]) -> None:
+    """Stop what holds the owned partitions and clear all their signatures before any GPT write triggers udev."""
     all_pdevs = [pdev for _, pairs in targets for _, pdev in pairs]
     if not all_pdevs:
         return
+    for device in running_arrays_holding(all_pdevs):
+        stop_md_zone(device)  # a zone's array that runs under another name, or an old one on a slice that has left its zone
     stop_leftovers(all_pdevs)
-    for pdev in all_pdevs:
-        run_cmd(["mdadm", "--zero-superblock", "--force", pdev], check=False)
-        run_cmd(["wipefs", "-a", pdev], check=False)
+    for drive, pairs in targets:
+        for pnum, pdev in pairs:
+            if _still_owned(pool, drive, pnum):
+                run_cmd(["mdadm", "--zero-superblock", "--force", pdev], check=False)
+                run_cmd(["wipefs", "-a", pdev], check=False)
     run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
     stop_leftovers(all_pdevs)
 
 
-def _delete_partition_with_retry(dev_path: str, pnum: int) -> None:
-    """Delete one owned GPT partition, retrying transient udev EBUSY holds."""
-    assert dev_path and pnum >= 1, "valid partition target required"
+def _delete_partition_with_retry(pool: str, drive: dict[str, Any], pnum: int) -> bool:
+    """Delete one owned GPT partition, retrying transient udev EBUSY holds. False when the drive's name does not lead to it any more: nothing is deleted then."""
+    assert pnum >= 1, "valid partition target required"
     for attempt in range(DELETE_TRIES):
         run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
+        if not _still_owned(pool, drive, pnum):
+            break
         try:
-            delete_gpt_partition(dev_path, pnum)
-            return
+            delete_gpt_partition(drive["path"], pnum)
+            return True
         except TranscendSysError as exc:
             if "is in use (" not in str(exc) or attempt + 1 >= DELETE_TRIES:
                 raise
             time.sleep(DELETE_PAUSE_S)
+    return False
 
 
 def _delete_owned_partitions(
+    pool: str,
     targets: list[tuple[dict[str, Any], list[tuple[int, str]]]],
     drive_present: Any,
 ) -> tuple[list[str], list[str]]:
-    """Delete verified owned GPT partitions across targets still present on the host."""
+    """Delete verified owned GPT partitions across targets still present on the host. A drive whose name leads to another disk by now counts as detached."""
     released: list[str] = []
     detached: list[str] = []
     for drive, pairs in targets:
-        dev_path = drive.get("path") or ""
-        if not drive_present(dev_path):
-            detached.append(str(drive["drive_id"]))
-            continue
-        for pnum, _pdev in pairs:
-            _delete_partition_with_retry(dev_path, pnum)
-        released.append(str(drive["drive_id"]))
+        done = drive_present(drive.get("path") or "") and all(_delete_partition_with_retry(pool, drive, pnum) for pnum, _pdev in pairs)
+        (released if done else detached).append(str(drive["drive_id"]))
     return released, detached
 
 
 def _remove_state_files(state_dir: str, pool: str) -> None:
-    """Delete <pool>.json and bounded <pool>-grow-*.bak backup files from state_dir."""
+    """Delete <pool>.json, the health check's note beside it, and bounded <pool>-grow-*.bak backup files from state_dir."""
     assert state_dir and pool, "state_dir and pool required"
-    state_file = os.path.join(state_dir, f"{pool}.json")
-    if os.path.exists(state_file):
-        os.unlink(state_file)
+    for state_file in (os.path.join(state_dir, f"{pool}.json"), service.beside(state_dir, pool)):
+        if os.path.exists(state_file):
+            os.unlink(state_file)
     if not os.path.isdir(state_dir):
         return
     entries = sorted(os.listdir(state_dir))[:4096]
@@ -143,11 +158,12 @@ def destroy_pool(
         if helpers["is_mounted"](mountpoint):
             run_cmd(["umount", mountpoint], timeout=operation_timeout_seconds())
         for zone in state.get("zones") or []:
-            stop_md_zone(zone["md_path"])
+            if not strange_array(zone):
+                stop_md_zone(zone["md_path"])
         attached, skipped = _partition_drives(state, helpers["drive_present"])
         targets = [(drive, _owned_drive_partitions(pool, drive)) for drive in attached]
-        _wipe_owned_signatures(targets)
-        released, detached = _delete_owned_partitions(targets, helpers["drive_present"])
+        _wipe_owned_signatures(pool, targets)
+        released, detached = _delete_owned_partitions(pool, targets, helpers["drive_present"])
         skipped = sorted(set(skipped) | set(detached))
         run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
         _remove_state_files(state_dir, pool)

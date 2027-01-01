@@ -59,8 +59,9 @@ class RebuildAliasTests(TestCase):
         self.holders = {path: {"md122"} for path in self.active_paths}
         self.holders[str(self.parts[2])] = {"md126"}
         self.mocks.enter_context(patch.object(rebuild_alias.quarantine, "_holders", side_effect=lambda p: self.holders.get(p, set())))
-        self.mocks.enter_context(patch.object(removal, "partlabel_path", side_effect=self.labels.get))
+        self.mocks.enter_context(patch.object(removal, "partlabel_path", side_effect=lambda label, _own=None: self.labels.get(label)))
         self.mocks.enter_context(patch.object(removal, "run_cmd", side_effect=self.read_partuuid))
+        self.mocks.enter_context(patch.object(removal, "_partition_inventory", side_effect=lambda: [{"path": removal.os.path.realpath(path), "partuuid": guid} for path, guid in self.ids.items()]))
         self.mocks.enter_context(patch.object(assemble, "run_cmd", side_effect=self.md_export))
         self.mocks.enter_context(patch.object(rebuild_alias.quarantine, "MD_SYSFS", self.tmp))
         for position, part in enumerate(self.parts[:2]):
@@ -512,10 +513,11 @@ class RebuildAliasTests(TestCase):
         self.unregister_owner()
         self.owner["phase"] = "clear"
         with ExitStack() as mocks:
-            for method in ("pool_lock", "run_cmd", "refresh_device_paths", "save_state"):
+            for method in ("pool_lock", "run_cmd", "refresh_device_paths", "save_state", "_note_use"):
                 mocks.enter_context(patch.object(ops, method))
             mocks.enter_context(patch.object(ops, "load_state", return_value=self.state))
             mocks.enter_context(patch.object(ops, "_resolve_zone_parts", return_value=[]))
+            mocks.enter_context(patch.object(ops, "set_aside", return_value=set()))
             mocks.enter_context(patch.object(ops, "_active_md_members", side_effect=self.active))
             mocks.enter_context(patch.object(ops, "assemble_owned_zone", side_effect=lambda pool, zone, *args, **_: zone["md_path"]))
             mount = mocks.enter_context(patch.object(ops, "_scan_and_mount_pool", return_value=self.state["btrfs_uuid"]))
@@ -551,7 +553,7 @@ class RebuildAliasTests(TestCase):
     def owner_fixture(self):
         self.state["redundancy"] = "sdr"
         for idx, path in ((1, "/dev/md120"), (2, "/dev/md121")):
-            self.state["zones"].append({"zone_idx": idx, "md_path": path})
+            self.state["zones"].append({"zone_idx": idx, "md_path": path, "members": []})
         self.owner = {"zone_idx": 4, "drive_id": "d3", "phase": "evacuate", "uuid": "new-uu",
                       "new_uuid": "planned-uu", "fsid": self.state["btrfs_uuid"],
                       "parts": {"d3": "g-d3", "d4": "g-d4"}, "remaining": {"1": 7, "2": 8}}
@@ -1035,7 +1037,7 @@ class RebuildAliasTests(TestCase):
     def test_assemble_keeps_mount_and_state_when_alias_proof_defers(self):
         self.ids[str(self.parts[0])] = "foreign-partuuid"
         with ExitStack() as mocks:
-            for method in ("pool_lock", "run_cmd", "refresh_device_paths", "save_state"):
+            for method in ("pool_lock", "run_cmd", "refresh_device_paths", "save_state", "_note_use"):
                 mocks.enter_context(patch.object(ops, method))
             mocks.enter_context(patch.object(ops, "load_state", return_value=self.state))
             mocks.enter_context(patch.object(ops, "_resolve_zone_parts", return_value=list(self.active_paths)))
@@ -1138,7 +1140,7 @@ class ReprotectSlotAndGuardTests(TestCase):
              patch.object(ops.retired, "replay_retired") as rep, patch.object(ops, "save_state"), \
              patch.object(ops, "cmd_status", return_value={"state": "PROTECTED"}):
             self.assertEqual(ops.cmd_assemble(pool="trtest", mountpoint="/mnt/t", state_dir="/tmp", loop_only=True)["state"], "PROTECTED")
-        reb_res.assert_called_once_with(state, {}, ops._active_md_members)
+        reb_res.assert_called_once_with(state, {}, ops._active_md_members, [])
         rep.assert_called_once_with(state)
         state_open = {"pending_reclaim": {"zone_idx": 1}, "zones": [], "drives": [{"drive_id": "d1", "partitions": [{"part_num": 5, "part_path": "/dev/loop1p5", "quarantine_cleanup": {"zone_idx": 1}}]}]}
         with patch.object(retired, "_mounted_members") as mm:

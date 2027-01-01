@@ -86,14 +86,15 @@ class SecondSlotTests(ReleasedPartitionFixture):
         with patch.object(rebind, "_partition_inventory", return_value=rows):
             rebind.refresh_device_paths(draft, True)
         self.assertEqual(saved["part_path"], "/dev/loop0p2#detached-d0")
-        with (patch.object(ops, "partlabel_path", side_effect=lambda label: "/dev/" + label) as labels,
+        with (patch.object(ops, "partlabel_path", side_effect=lambda label, _own=None: "/dev/" + label) as labels,
               patch.object(ops.os.path, "exists", return_value=True)):
-            ops._resolve_zone_parts("trtest44", zone)
+            ops._resolve_zone_parts(draft, zone)
         self.assertNotIn("trtest44_d0_p2", [c.args[0] for c in labels.call_args_list])
         receipt = dict(self.state["pending_reclaim"], post_handoff=True, fallback={"quarantined": {"d0": 2}})
         self.assertEqual(set(quarantine._omitted(draft, zone, receipt)), {"d0"})
-        with (patch.object(ext, "run_cmd") as mdadm, patch.object(ext, "wait_md_idle")):
-            ext._replace_zone_slot(z=zone, old_id="d0", new_id="d7", new_part="/dev/newp2",
+        with (patch.object(ext, "run_cmd") as mdadm, patch.object(ext, "wait_md_idle"), patch.object(ext, "md_member_role", side_effect=[None, "in_sync"]),
+              patch.object(rebind, "_partition_inventory", return_value=rows)):  # os.close is a mock here, so a real lsblk would never end
+            ext._replace_zone_slot(state=draft, z=zone, old_id="d0", new_id="d7", new_part="/dev/newp2",
                                    new_part_num=2, old_online=False, active_md_members_fn=self.active_fn)
         args = [c.args[0] for c in mdadm.call_args_list]
         self.assertIn(["mdadm", "--manage", zone["md_path"], "--add", "/dev/newp2"], args)

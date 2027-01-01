@@ -29,6 +29,7 @@ class RecoverySuccessorTests(TestCase):
         self.rows = {d: ("/dev/"+d, "first", None) for d in self.selected}
         self.groups = {}
         self.claim = None
+        self.found = {}  # which partitions have a member's name by now
         self.events = []
         self.disk = deepcopy(self.pending)
 
@@ -53,6 +54,7 @@ class RecoverySuccessorTests(TestCase):
         self.patch(successor, "_evidence", side_effect=self.evidence)
         self.patch(successor.removal, "run_cmd", side_effect=self.zero)
         self.patch(successor.removal, "_member_md", side_effect=lambda path: self.rows[path.split("/")[-1]][1])
+        self.patch(successor.removal, "_partition_inventory", side_effect=lambda: [{"path": "/dev/"+d, "partuuid": self.found.get(d, "guid-"+d)} for d in self.ids])
 
     def prepare(self, available=None):
         members = [self.members[d] for d in (self.selected if available is None else available)]
@@ -89,6 +91,17 @@ class RecoverySuccessorTests(TestCase):
         self.assertEqual(self.pending["recovery_uuid"], chosen)
         self.assertEqual(self.events, ["save"]+[("clear",d) for d in self.selected])
         self.assertEqual(self.rows["d3"][1], "first")
+
+    def test_a_disk_that_has_got_the_name_of_a_member_is_not_cleared(self):
+        """_evidence looks at one member after another, so it has looked at the others since when one is cleared."""
+        self.install()
+        self.found = {"d4": "guid-other"}
+        with self.assertRaisesRegex(TranscendSysError, "^/dev/d4 is another partition now than when the command began: "):
+            self.prepare()
+        self.assertEqual(self.events, ["save", ("clear", "d0"), ("clear", "d2")])
+        self.found = {}
+        self.assertTrue(self.prepare())
+        self.assertEqual(self.events, ["save"]+[("clear", d) for d in self.selected], "it goes on when the drive has its name again")
 
     def test_disappearing_selected_member_is_retryable(self):
         self.install()
@@ -138,6 +151,22 @@ class RecoverySuccessorTests(TestCase):
                     successor._component(self.state,self.zone,self.pending,layouts,self.members["d1"],Mock())
             with patch.object(successor.removal,"_partition_id",return_value="wrong"), self.assertRaisesRegex(TranscendSysError,"PARTUUID"):
                 successor._component(self.state,self.zone,self.pending,layouts,self.members["d1"],Mock())
+
+    def test_a_component_with_a_name_that_mdadm_has_cut_is_the_zones_own(self):
+        pool = "p" * 28
+        self.state["pool"], self.zone["md_path"] = pool, f"/dev/md/{pool}_z10"
+        layouts = successor._layouts(self.state, self.zone, self.pending)
+        shape = f"MD_UUID=first\nMD_LEVEL={layouts['first']['raid_level']}\nMD_DEVICES={layouts['first']['raid_devices']}\n"
+        with patch.object(successor.removal, "partlabel_path", return_value="/dev/d2"), patch.object(successor.os.path, "exists", return_value=True), \
+             patch.object(successor.removal, "_partition_id", return_value="guid-d2"), patch.object(successor.quarantine, "_holders", return_value=set()), \
+             patch.object(successor, "_read_mounts", return_value=set()), patch.object(successor.removal, "_member_md", return_value="first"), \
+             patch.object(successor.removal, "run_cmd") as examine:
+            for shown in (f"{pool}_z1", f"{pool}_z10"):
+                examine.return_value = CompletedProcess([], 0, shape + f"MD_NAME={shown}\n", "")
+                self.assertEqual(successor._component(self.state, self.zone, self.pending, layouts, self.members["d2"], Mock())[1], "first")
+            examine.return_value = CompletedProcess([], 0, shape + f"MD_NAME={pool}_z2\n", "")
+            with self.assertRaisesRegex(TranscendSysError, "recovery component name, UUID or recorded geometry changed"):
+                successor._component(self.state, self.zone, self.pending, layouts, self.members["d2"], Mock())
 
     def test_inactive_holder_with_an_extra_slave_is_foreign(self):
         root = Path(self.stack.enter_context(TemporaryDirectory()))

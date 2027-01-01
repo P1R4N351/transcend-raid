@@ -2,19 +2,23 @@
 import json
 import os
 import re
+from contextlib import suppress
 from pathlib import Path
 
 import transcend_quarantine as quarantine
+import transcend_rebind as rebind
 import transcend_retired as retired
 import transcend_remove_resume as removal
+import transcend_replace_journal as replacing
 import transcend_returning_alias as returning
 import transcend_returning_group as group
 from transcend_assemble import _md_identity, _shared_fsid
-from transcend_sys import (SETTLE_UDEV, TranscendSysError, part_path, partlabel_path, read_md_state, remove_stopped_zone_link, run_cmd,
-                           zone_link_snapshot)
+from transcend_sys import (SETTLE_UDEV, TranscendSysError, own_label, part_path, partlabel_path, read_md_state, remove_stopped_zone_link, run_cmd,
+                           running_arrays_holding, running_members, stop_md_zone, zone_link_snapshot)
 
 
 MDADM_MAP = Path("/run/mdadm/map")
+MD_BY_UUID = "/dev/disk/by-id/md-uuid-"  # udev's links to the arrays that run
 CLASS_BLOCK = Path("/sys/class/block")
 RETIRED_STATUSES = ("removed", "failed", "replaced")
 MAX_RETURNED = 16  # slices of a parked claimant beyond its recorded ones; a zone has one slice per drive
@@ -97,7 +101,7 @@ def _stale_claims(state, zone):
             number = part.get("left_zone") if part.get("zone_idx") is None else part["zone_idx"] if gone else None
             if (number == zone["zone_idx"] and part.get("partuuid")
                     and (part.get("start_byte"), part.get("span_bytes")) == extent):
-                path = partlabel_path(f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}")
+                path = partlabel_path(*own_label(state, drive["drive_id"], part["part_num"]))
                 if path:
                     present.append((drive["drive_id"], part, path))
     name = f"{state['pool']}_z{zone['zone_idx']}"
@@ -208,14 +212,24 @@ def _journal_target(state, zone):
     return (chosen[0], chosen[2]) if chosen else (None, None)
 
 
-def _mapped_name_holder(path):
-    """The array for which mdadm's map reserves the name, as (device, UUID in the map), or (None, None). A row whose array
-    is gone reserves nothing: mdadm skips it and creates the new array (measured with v4.4)."""
+def _map_rows():
+    """The rows of mdadm's map: array, metadata version, UUID and name. A row whose array is gone reserves nothing: mdadm skips it and
+    creates the new array (measured with v4.4)."""
     try:
         rows = [line.split() for line in MDADM_MAP.read_text().splitlines()]
     except FileNotFoundError:
         rows = []
-    named = [row for row in rows if row and row[-1] == path and (quarantine.MD_SYSFS / row[0]).is_dir()]
+    return [row for row in rows if row and (quarantine.MD_SYSFS / row[0]).is_dir()]
+
+
+def reserved_for(pattern):
+    """The arrays for which mdadm's map reserves a name of this pattern. Two can have the same one."""
+    return sorted({"/dev/" + row[0] for row in _map_rows() if re.fullmatch(pattern, row[-1])})
+
+
+def _mapped_name_holder(path):
+    """The array for which mdadm's map reserves the name, as (device, UUID in the map), or (None, None)."""
+    named = [row for row in _map_rows() if row[-1] == path]
     if not named:
         return None, None
     if len(named) != 1 or len(named[0]) != 4 or not re.fullmatch(r"md[0-9]+", named[0][0]):
@@ -223,20 +237,154 @@ def _mapped_name_holder(path):
     return "/dev/" + named[0][0], named[0][2]
 
 
-def require_own_names(zones):
-    """Refuse a command that builds these zones again while the name of one is reserved for another array. mdadm creates
-    nothing under such a name, and by then the zone has been taken apart."""
-    for zone in zones:
-        path = zone["md_path"]
+def require_own_names(state, zones):
+    """Before a command builds these zones again: free their names. Refuse it while the name of one is still reserved for another array. mdadm
+    creates nothing under such a name, and by then the zone has been taken apart."""
+    paths = [zone["md_path"] for zone in zones]
+    free_names(state, paths)
+    for path in paths:
         holder = _mapped_name_holder(path)[0]
         if holder not in (None, os.path.realpath(path)):
             raise TranscendSysError(f"{path} leads to {os.path.realpath(path)}, but mdadm reserves the name for {holder}, so "
                                     "the zone cannot be built again. Run assemble, which stops an old array; if it cannot, detach the old drives")
 
 
+def free_names(state, paths, waiting=False):
+    """Before arrays are made with these names, or get them back: stop every one that has such a name and holds nothing but partitions of this pool that no zone lists, or
+    nothing at all any more. When a drive that was lost or replaced is attached again, udev makes an array of its old slice. It waits for its other members, and no link leads to
+    it, but mdadm gives its name to no other array. What is left of a zone that Btrfs does not use any more can wait like that as well, so the slices of an array that waits may
+    be listed. With `waiting`, one that runs is left alone. Nothing is written, and an array that is in use cannot be stopped."""
+    named = {device: members_of(device) for path in paths for device in reserved_for(re.escape(path))}
+    if not named:
+        return
+    rows = rebind._partition_inventory()
+    left, own = rebind.left_slices(state, rows), {os.path.realpath(path) for path in rebind.own_slices(state, rows)}
+    for device, held in named.items():
+        idle = waits(device)
+        if _deserted(device) or held and held <= (own if idle else left) and (idle or not waiting):
+            stop_md_zone(device)
+
+
+def stop_deserted(pool):
+    """Stop the arrays with the name of one of this pool's zones that have lost the disks of all their members. Such an array holds nothing. But md keeps it, and mdadm makes
+    no other array with its name (measured with v4.4). Some wait for their other members. The old half of a mirror runs, and md never takes the last member out of a mirror."""
+    for device in reserved_for(rf"/dev/md/{re.escape(pool)}_z[0-9]+"):
+        if _deserted(device):
+            stop_md_zone(device)
+        elif _deserted(device, waiting=False):
+            with suppress(TranscendSysError):  # Btrfs or somebody else uses it
+                stop_md_zone(device)
+
+
+def _deserted(device, waiting=True):
+    """Whether the disks of all members of an array are gone: of one that waits, or of any. One that lists no member may be about to get its first."""
+    links = list((quarantine.MD_SYSFS / os.path.basename(device) / "slaves").glob("*"))
+    return bool(links) and not any(link.exists() for link in links) and (waits(device) or not waiting)
+
+
+def waits(device):
+    """Whether an array has not been started: udev has made it, and it waits for its other members. False for one that is gone."""
+    try:
+        return (quarantine.MD_SYSFS / os.path.basename(device) / "md" / "array_state").read_text().strip() == "inactive"
+    except OSError:
+        return False
+
+
+def members_of(device):
+    """The partitions that an array holds, whether or not it runs. A disk that is gone leaves a link that leads nowhere."""
+    return {"/dev/" + entry.name for entry in (quarantine.MD_SYSFS / os.path.basename(device) / "slaves").glob("*") if entry.exists()}
+
+
+def _named_slices(disks):
+    """The md members on all other disks, by the array name in their superblock. In front of a colon is the name of a host."""
+    found = {}
+    for row in json.loads(run_cmd(["lsblk", "--json", "--list", "--paths", "--output", "PATH,PKNAME,FSTYPE,LABEL"]).stdout)["blockdevices"]:
+        if row["fstype"] == "linux_raid_member" and not {row["path"], row["pkname"]} & disks:
+            found.setdefault((row["label"] or "").rpartition(":")[2], set()).add(row["path"])
+    return found
+
+
+def require_free_names(paths, disks):
+    """Refuse to create arrays on these disks while an array on another disk has one of the names. If it is assembled, mdadm creates nothing
+    under its name, and by then the disks have been partitioned. If it is not, udev can give it the name at the next start."""
+    elsewhere = _named_slices(set(disks))
+    for path in paths:
+        others = set(elsewhere.get(os.path.basename(path), ()))
+        for holder in name_holders(path):
+            array = quarantine.MD_SYSFS / os.path.basename(holder)
+            if array.is_dir():
+                others |= {holder, *members_of(holder)}
+        if others:
+            raise TranscendSysError(f"{path} is already the name of another array ({', '.join(sorted(others))}). Nothing was written. Detach its "
+                                    "disks, wipe them, give them to this command too, or choose another name for the new pool")
+
+
+def require_unused_names(pool, zones):
+    """Refuse to open these zones while another array has the name of one: mdadm would create nothing under it, and by then the disks
+    have been partitioned. The same goes for a name that is too long for mdadm, in a pool that earlier versions made."""
+    for path in (f"/dev/md/{pool}_z{zone['zone_idx']}" for zone in zones):
+        if len(os.path.basename(path)) > 32:
+            raise TranscendSysError(f"{path}, which a new zone needs, is too long a name for an array. Nothing was changed. The pool goes on "
+                                    "working, but it cannot get any more zones. For that, copy its files to a new pool with a shorter name")
+        others = {*reserved_for(re.escape(path)), _linked(path)} - {None}
+        if others:
+            raise TranscendSysError(f"{path}, which a new zone needs, is already the name of {' and '.join(sorted(others))}. Nothing was changed. Run "
+                                    "assemble, which stops an old array that never started; stop one that runs with `mdadm --stop`, or "
+                                    "detach its disks")
+
+
+def strange_array(zone):
+    """What to say when the zone's name leads to an array that runs and holds none of the zone's partitions: one of an earlier pool with
+    the same name. Else None."""
+    path, held = zone["md_path"], running_members(zone["md_path"])
+    if not held or not {os.path.realpath(m["part_path"]) for m in zone["members"]}.isdisjoint(held):
+        return None
+    device = os.path.realpath(path)
+    return (f"{path} leads to {device}, which holds none of the zone's partitions ({', '.join(held)}). If nothing needs that array, stop it "
+            f"with `mdadm --stop {device}`, otherwise detach its disks; then run assemble")
+
+
+def name_error(state, zone):
+    """Why the zone's name does not lead to its array, although that array or another one runs. Else None. An unfinished repair can have built
+    the array on partitions that the zone does not list yet: then the checks of its journal decide. What a replace or an add has emptied gets a new
+    array, whatever name the one before it has."""
+    if _owner_journal(state, zone):
+        return None
+    zone = replacing.with_joining(state, zone)
+    strange = strange_array(zone)
+    if strange:
+        return strange
+    own = running_arrays_holding([m["part_path"] for m in zone["members"]])
+    if not own or os.path.realpath(zone["md_path"]) in own or zone["zone_idx"] == replacing.emptied_zone(state):
+        return None
+    return f"the zone's array runs as {' and '.join(own)}, not under the name {zone['md_path']}; run assemble, which gives it its name"
+
+
+def take_name(zone, device, uuid, state=None):
+    """Make the zone's name lead to its array, which has run under another one so far. Returns what is in the way, or None. With the pool's `state`, an old array of this pool
+    that only waits is no longer in the way."""
+    path = zone["md_path"]
+    try:
+        if state:
+            free_names(state, [path], waiting=True)
+        _bind_name(path, device, uuid)
+    except (OSError, TranscendSysError) as error:
+        return strange_array(zone) or f"{path} does not lead to {device}, the zone's array: {error}"
+    others = [other for other in reserved_for(re.escape(path)) if other != device]
+    return (f"{path} is still reserved for {' and '.join(others)}; stop that array or detach its disks, then run assemble again: until then "
+            "mdadm can refuse to build the zone again") if others else None
+
+
+def _linked(path):
+    """Where a zone's name leads, or None. A name that the tool has set goes by the UUID of its array (_bind_name). While that array is stopped
+    it leads nowhere, and nobody has it."""
+    target = os.path.realpath(path) if os.path.lexists(path) else None
+    return None if target and target.startswith(MD_BY_UUID) else target
+
+
 def _rebuild_name_holder(path):
     """Resolve the canonical name, including a parked array known only to mdadm's map."""
-    link = os.path.realpath(path) if os.path.lexists(path) else None
+    link = _linked(path)
     device, mapped = _mapped_name_holder(path)
     if not device:
         if link and not re.fullmatch(r"/dev/md[0-9]+", link):
@@ -250,7 +398,7 @@ def _rebuild_name_holder(path):
 def name_holders(path):
     """Every array that has the zone's name. The link can lead to the zone's array while mdadm's map reserves the name for
     an old one: assemble bound the link after a boot, and then an old drive was plugged in again."""
-    mapped, link = _mapped_name_holder(path)[0], os.path.realpath(path) if os.path.lexists(path) else None
+    mapped, link = _mapped_name_holder(path)[0], _linked(path)
     if mapped and link and link != mapped:
         return {link, mapped}
     return {_rebuild_name_holder(path)[0]} - {None}
@@ -344,7 +492,7 @@ def _returned_slice(state, zone, path, record, device, pending):
     band = (part.get("start_byte"), part.get("span_bytes"))
     if band != (zone["start_byte"], zone["span_bytes"]) or _partition_band(path) != band:
         return f"is {did} partition {num}, outside zone {zone['zone_idx']}'s band"
-    if partlabel_path(f"{state['pool']}_{did}_p{num}") != os.path.realpath(path):
+    if partlabel_path(*own_label(state, did, num)) != os.path.realpath(path):
         return f"does not carry the label of {did} partition {num}"
     if removal._member_md(path) != record["md_uuid"]:
         return "carries another md identity than the retired array"
@@ -750,14 +898,14 @@ def _restore_name(state, zone, binding, roster, active_fn, actual):
     refused = _end_claim(state, zone, device, records, roster)
     if refused and os.path.lexists(path) and os.path.realpath(path) != device:
         raise TranscendSysError(f"canonical MD name is occupied: {refused}")
-    _bind_name(path, device)
+    _bind_name(path, device, uuid)
     return refused
 
 
 def _other_holder(path, device):
     """The array other than the zone's live one that has the zone's name, by the link or only reserved in mdadm's map,
     as (device, UUID in the map), or (None, None)."""
-    link = os.path.realpath(path) if os.path.lexists(path) else device
+    link = _linked(path) or device
     mapped = _mapped_name_holder(path)
     if link != device:
         return link, mapped[1] if mapped[0] == link else None
@@ -783,32 +931,34 @@ def _end_claim(state, zone, device, records, roster):
         remove_stopped_zone_link(path, link)
     except (OSError, TranscendSysError) as error:
         return (f"{path} is still reserved for {'the old array ' + claim[0] if claim[0] else 'another array'} ({error}); detach "
-                "the old drives or stop that array, then run assemble again: until then the zone cannot be built again")
+                "the old drives or stop that array, then run assemble again: until then mdadm can refuse to build the zone again")
     return None
 
 
-def _bind_name(path, device):
-    """Point the zone's canonical name at its live array."""
+def _bind_name(path, device, uuid):
+    """Point the zone's canonical name at its live array, where possible by the link that udev has for the array's UUID. When arrays are stopped
+    by hand and started again, they can change their numbers, and nothing but udev keeps its links right."""
     if os.path.realpath(path) == device:
         return
     if os.path.lexists(path):
         raise TranscendSysError(f"canonical MD name is occupied at {path}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    by_uuid = MD_BY_UUID + uuid
     try:
-        os.symlink(device, path)
+        os.symlink(by_uuid if os.path.realpath(by_uuid) == device else device, path)
     except FileExistsError:
         pass
     if os.path.realpath(path) != device:
         raise TranscendSysError(f"canonical MD name {path} could not be bound to {device}")
 
 
-def restore(state, bindings, active_fn):
-    """Restore canonical /dev/md/<pool>_z<idx> symlinks after proving full mounted Btrfs roster."""
+def restore(state, bindings, active_fn, started=()):
+    """Restore canonical /dev/md/<pool>_z<idx> symlinks after proving full mounted Btrfs roster: the arrays that assemble has `started`, or those of all zones."""
     if not bindings:
         return []
     actual = {idx: binding[0] for idx, binding in bindings.items() if binding[3]}
     try:
-        roster = retired._mounted_members(state, actual)
+        roster = retired._mounted_members(state, actual, started)
     except (OSError, TranscendSysError) as error:
         return [f"recovered MD names deferred: {error}"]
     if not roster:
@@ -816,11 +966,13 @@ def restore(state, bindings, active_fn):
     warnings = []
     for zone in state["zones"]:
         idx = zone["zone_idx"]
-        if idx in bindings:
+        if idx in bindings and idx != replacing.emptied_zone(state):
             try:
+                free_names(state, [zone["md_path"]], waiting=True)
                 warning = _restore_name(state, zone, bindings[idx], roster, active_fn, actual)
                 if warning:
                     warnings.append(f"zone {idx}: {warning}")
             except (OSError, TranscendSysError) as error:
-                warnings.append(f"zone {idx} name binding deferred: {error}")
+                strange = strange_array(zone)
+                warnings.append(f"zone {idx}: {strange}" if strange else f"zone {idx} name binding deferred: {error}")
     return warnings

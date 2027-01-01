@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import io
+import itertools
 import os
 import sys
 import tempfile
@@ -54,6 +55,7 @@ class Kernel:
         self.enospc = None
         self.size = 1 << 30
         self.parked = {}  # inactive arrays without a name that udev made of slices that still carry old metadata
+        self.unplugged = set()  # disks
 
     @staticmethod
     def array(uuid, level, parts):
@@ -156,7 +158,7 @@ class Kernel:
         if self.arrays.pop(md, None) is not None:
             self.ran(["mdadm", "--stop", md])
 
-    def stop_leftovers(self, parts):
+    def stop_leftovers(self, parts, beside=(), running=False):
         self.parked = {md: held for md, held in self.parked.items() if not set(parts) & held}
 
     def md_state(self, md):
@@ -170,7 +172,9 @@ class Kernel:
         return self.arrays.get(md, {"members": {}})["members"].get(part)
 
     def active(self, md, strict=False):
-        return {p for p, r in self.arrays[md]["members"].items() if r != "faulty"}
+        if strict and md not in self.arrays:
+            raise TranscendSysError(f"mdadm --detail failed for {md}")
+        return {p for p, r in self.arrays.get(md, {"members": {}})["members"].items() if r not in ("faulty", "spare")}  # as in _active_md_members
 
     def devices(self, mountpoint, strict=False):
         return [(n, md) for n, md in enumerate(sorted(self.used), start=1)]
@@ -226,19 +230,24 @@ class Kernel:
     def patches(self, stack):
         for module in (ops, ext):
             for name, fake in (("run_cmd", self.run), ("create_md_zone", self.create), ("stop_md_zone", self.stop),
-                               ("read_md_state", self.md_state), ("md_member_role", self.role),
-                               ("stop_leftovers", self.stop_leftovers)):
+                               ("read_md_state", self.md_state), ("md_member_role", self.role)):
                 stack.enter_context(mock.patch.object(module, name, fake))
+        stack.enter_context(mock.patch.object(ext, "stop_leftovers", self.stop_leftovers))
+        stack.enter_context(mock.patch.object(ext, "wait_md_idle", self.wait))
         for name, fake in (("wait_md_idle", self.wait), ("evacuate_btrfs_device", self.evacuate),
                            ("_active_md_members", self.active), ("append_gpt_partition", self.append),
                            ("delete_gpt_partition", self.delete), ("gpt_partuuids", self.gpt),
                            ("remove_kernel_partition", self.remove), ("btrfs_devid", lambda mnt, dev: 2),
+                           ("_drive_present", lambda path: path not in self.unplugged),
                            ("btrfs_device_count", lambda mnt: len(self.used)), ("release_stale_suspend", self.release),
                            ("block_size_bytes", lambda dev: self.size)):
             stack.enter_context(mock.patch.object(ops, name, fake))
         stack.enter_context(mock.patch.object(ext, "btrfs_device_list", self.devices))
+        stack.enter_context(mock.patch.object(ext.rebind, "_partition_inventory", lambda: []))
+        stack.enter_context(mock.patch.object(ext, "partlabel_path", lambda label, partuuid: None))
         stack.enter_context(mock.patch.object(ext, "array_uuid", lambda op, md: self.arrays[md]["uuid"]))
         stack.enter_context(mock.patch.object(replacing, "disk_partuuids", self.view))
+        stack.enter_context(mock.patch.object(ops.removal, "_member_md", lambda part: None))
 
 
 def zone():
@@ -252,11 +261,13 @@ class WideningTests(unittest.TestCase):
 
     def widen(self, kernel, progress, saves, *, full=False, tmp="/nonexistent", part=NEW, drive="d2"):
         z = zone()
+        journal = {"old_id": None, "new_id": drive, "previous_ids": [], "done": [], "steps": [{"kind": "widen", "zone_idx": 0, "part_num": 1, "widen": progress}]}
+        state = {"zones": [z], "drives": [{"drive_id": did, "path": f"/dev/{did}", "partitions": []} for did in ("d0", "d1", drive)], replacing.ADD_KEY: journal}
         usage = {"used_bytes": 64 * MIB if full else 0, "device_size_bytes": 128 * MIB, "free_est_bytes": 0 if full else 512 * MIB}
         with ExitStack() as stack:
             kernel.patches(stack)
             stack.enter_context(mock.patch.object(ops, "btrfs_usage", return_value=usage))
-            ops._widen_existing_zone(z=z, new_drive_id=drive, new_part_path=part, new_part_num=1, redundancy="sdr",
+            ops._widen_existing_zone(state=state, z=z, new_drive_id=drive, new_part_path=part, new_part_num=1, redundancy="sdr",
                                      mountpoint=MNT, state_dir=tmp, pool=POOL, progress=progress,
                                      save=lambda: saves.append(copy.deepcopy(progress)))
         return z
@@ -356,6 +367,44 @@ class WideningTests(unittest.TestCase):
                     self.assertEqual((len(conversions), len(adds), len(reshapes)), (1, 1, 1))
                     continued = [c for c in kernel.commands if c[:3] == ["mdadm", "--grow", "--continue"]]
                     self.assertEqual(len(continued), 1 if (power_cycle and nth == 3) else 0)
+
+    def test_a_level_that_did_not_reach_the_disks_is_changed_again(self):
+        """The disks dropped out right before md was to note the new level on them. The command went on as far as it got, and after the restart the array is a mirror again."""
+        for nth, phase in ((1, "converted"), (2, "converted"), (2, "added")):
+            for spare in (False, True):
+                with self.subTest(killed_after=nth, phase=phase, spare=spare), tempfile.TemporaryDirectory() as tmp:
+                    kernel, saves = Kernel(), []
+                    kernel.kill_after(nth)
+                    with self.assertRaises(Killed):
+                        self.widen(kernel, {}, saves, full=True, tmp=tmp)
+                    kernel.kill = None
+                    kernel.arrays[MD].update(level="raid1", members={part: "in_sync" for part in OLD} | ({NEW: "spare"} if spare else {}))
+                    z = self.widen(kernel, dict(saves[-1], phase=phase), saves, full=True, tmp=tmp)
+                    self.assert_widened(kernel, z)
+                    self.assertEqual(kernel.arrays[MD]["raid_disks"], 3)
+
+    def test_a_zone_that_has_lost_a_slice_is_not_reshaped(self):
+        """A drive or the new disk dropped out after the command had looked. md can still list its slice as failed, or can have given the drive's place to the new slice by then."""
+        cases = (*((f"d{n}", part, f"\\. If d{n} stays away, the new disk takes its place in this zone") for n, part in enumerate(OLD)), ("the new disk", NEW, ", with another disk if it has failed"))
+        for (name, part, then), listed in itertools.product(cases, (False, True)):
+            with self.subTest(name=name, listed=listed), tempfile.TemporaryDirectory() as tmp:
+                kernel, saves = Kernel(), []
+
+                def drops_out():
+                    if len(kernel.commands) == 2:  # the level, and the new slice
+                        kernel.arrays[MD]["members"][part] = "faulty"
+                        if not listed:
+                            del kernel.arrays[MD]["members"][part]
+                    return False
+                kernel.kill = drops_out
+                for run in range(2 if part in OLD else 1):  # also when the command is run again
+                    with self.assertRaisesRegex(TranscendSysError, f"^{name} has dropped out, so zone 0 was not widened\\. See the kernel log, and run the command again{then}$"):
+                        self.widen(kernel, copy.deepcopy(saves[-1]) if saves else {}, saves, full=True, tmp=tmp)
+                    self.assertEqual((saves[-1]["phase"], kernel.arrays[MD]["raid_disks"]), ("added", 2))
+                if part in OLD:
+                    kernel.arrays[MD]["members"][part] = "in_sync"
+                self.assert_widened(kernel, self.widen(kernel, copy.deepcopy(saves[-1]), saves, full=True, tmp=tmp))
+                self.assertEqual(kernel.arrays[MD]["raid_disks"], 3)
 
     def test_an_evacuation_that_runs_out_of_space_grows_the_array_in_place(self):
         kernel, saves = Kernel(), []
@@ -497,13 +546,11 @@ class OpeningTests(unittest.TestCase):
     def open(self, kernel, state, saves, new_id="d2"):
         journal = {"new_id": new_id, "previous_ids": [] if new_id == "d2" else ["d2"]}
         helpers = {"save_state": lambda *_: saves.append(copy.deepcopy(state)),
-                   "ensure_tail_partition": ops._ensure_tail_partition, "active_md_members": kernel.active}
+                   "ensure_tail_partition": ops._ensure_tail_partition, "active_md_members": kernel.active, "drive_present": lambda path: True}
         with ExitStack() as stack:
             kernel.patches(stack)
-            slot = stack.enter_context(mock.patch.object(ext, "_slot_step"))
             ext._unlock_step(state=state, step=state["step"], journal=journal, new_part=f"/dev/loop{int(new_id[1:]) + 1}p2",
-                             state_dir="/tmp", pool=POOL, helpers=helpers, online={})
-        return slot
+                             state_dir="/tmp", pool=POOL, helpers=helpers)
 
     def killed(self, nth, power_cycle=False):
         """Open the zone, kill the run after its nth command, and return the kernel and the last saved state."""
@@ -544,15 +591,14 @@ class OpeningTests(unittest.TestCase):
                     if nth == 5:
                         self.assertEqual(kernel.commands[killed_at:], [], "Btrfs already used the array")
 
-    def test_a_later_disk_rebuilds_an_array_btrfs_does_not_use_and_takes_over_one_it_does(self):
+    def test_a_later_disk_rebuilds_an_array_btrfs_does_not_use_and_leaves_one_it_does(self):
         for nth, takeover in ((3, False), (4, False), (5, True)):
             with self.subTest(killed_after=nth):
                 kernel, state = self.killed(nth)
                 state["step"]["member_ids"] = ["d0", "d1", "d3"]
-                slot = self.open(kernel, state, [], new_id="d3")
+                self.open(kernel, state, [], new_id="d3")
                 [z] = state["zones"]
                 self.assertEqual(z["members"][-1]["drive_id"], "d2" if takeover else "d3")
-                self.assertEqual(slot.called, takeover)
                 self.assertEqual(kernel.arrays[self.MD5]["uuid"], state["step"]["open"]["md_uuid"])
                 self.assertEqual(kernel.active(self.MD5), {m["part_path"] for m in z["members"]})
                 self.assertIn(self.MD5, kernel.used)
@@ -562,7 +608,7 @@ class WideningHandoverTests(unittest.TestCase):
     """A later disk, d3, takes over a widening of zone 0 that an earlier disk of the same operation, d2, began."""
 
     def state(self):
-        drives = [{"drive_id": f"d{n}", "partitions": [{"part_num": 1, "part_path": path}]}
+        drives = [{"drive_id": f"d{n}", "path": path.removesuffix("p1"), "partitions": [{"part_num": 1, "part_path": path}]}
                   for n, path in enumerate([*OLD, EARLIER, NEW])]
         return {"pool": POOL, "mountpoint": MNT, "redundancy": "sdr", "zones": [zone()], "drives": drives,
                 "step": {"kind": "widen", "zone_idx": 0, "part_num": 1}}
@@ -576,13 +622,10 @@ class WideningHandoverTests(unittest.TestCase):
         with ExitStack() as stack:
             kernel.patches(stack)
             stack.enter_context(mock.patch.object(ops, "btrfs_usage", return_value=usage))
-            slot = stack.enter_context(mock.patch.object(ext, "_slot_step"))
             ext._widen_step(state=state, z=state["zones"][0], step=state["step"], journal=journal,
-                            new_part=EARLIER if new_id == "d2" else NEW, state_dir=tmp, pool=POOL, helpers=helpers,
-                            online={"d2": True})
-        return slot
+                            new_part=EARLIER if new_id == "d2" else NEW, state_dir=tmp, pool=POOL, helpers=helpers)
 
-    def test_the_earlier_slice_leaves_unless_it_holds_pool_data_and_then_the_later_disk_takes_its_place(self):
+    def test_the_earlier_slice_leaves_unless_it_holds_pool_data(self):
         for grow, nth, takeover, saved in ((True, 2, False, None), (True, 2, False, "added"), (True, 3, True, None),
                                            (False, 3, False, None), (False, 5, True, None)):
             with self.subTest(grow=grow, killed_after=nth, saved=saved), tempfile.TemporaryDirectory() as tmp:
@@ -594,12 +637,9 @@ class WideningHandoverTests(unittest.TestCase):
                 state = copy.deepcopy(saves[-1])
                 if saved:
                     state["step"]["widen"]["phase"] = saved
-                slot = self.widen(kernel, state, [], "d3", grow, tmp)
+                self.widen(kernel, state, [], "d3", grow, tmp)
                 ids = [m["drive_id"] for m in state["zones"][0]["members"]]
                 self.assertEqual(ids, ["d0", "d1", "d2" if takeover else "d3"])
-                self.assertEqual(slot.called, takeover)
-                if takeover:
-                    self.assertEqual(slot.call_args.kwargs["giver"], "d2")
                 self.assertIn(MD, kernel.used)
                 self.assertEqual(kernel.active(MD), {*OLD, EARLIER} if takeover else {*OLD, NEW})
 
@@ -622,6 +662,7 @@ class AddJournalTests(unittest.TestCase):
             progress["phase"] = "grown"
             z["members"].append({"drive_id": new_drive_id, "part_path": new_part_path, "part_num": new_part_num})
             z["raid_devices"] += 1
+            return True
         with ExitStack() as stack:
             for name, value in (("pool_lock", ExitStack()), ("_is_mounted", True), ("verify_add_zones_healthy", None),
                                 ("_plan_tail_unlocks", ([], [])), ("cmd_status", {"pool": rj.POOL})):
@@ -645,7 +686,7 @@ class AddJournalTests(unittest.TestCase):
         return [sum(m["drive_id"] == drive_id for m in z["members"]) for z in world.saved["zones"]]
 
     def test_a_killed_add_finishes_on_the_same_disk_from_the_zone_it_stopped_in(self):
-        world = rj.World()
+        world = rj.World(rj.whole_state())
         with self.assertRaises(rj.Killed):
             self.add(world, "/dev/loop5", kill_zone=1)
         self.assertEqual(world.saved[replacing.ADD_KEY]["done"], [0])
@@ -656,7 +697,7 @@ class AddJournalTests(unittest.TestCase):
         self.assertEqual([d["drive_id"] for d in world.saved["drives"]].count("d4"), 1)
 
     def test_another_blank_disk_takes_over_and_the_first_disks_spare_leaves_the_array(self):
-        world = rj.World()
+        world = rj.World(rj.whole_state())
         with self.assertRaises(rj.Killed):
             self.add(world, "/dev/loop5", kill_zone=0)
         first = next(p for p in world.arrays[world.saved["zones"][0]["md_path"]] if p.startswith("/dev/loop5"))
@@ -669,7 +710,7 @@ class AddJournalTests(unittest.TestCase):
 
 
     def test_a_disk_of_the_pool_cannot_take_a_pending_add_over(self):
-        world = rj.World()
+        world = rj.World(rj.whole_state())
         with self.assertRaises(rj.Killed):
             self.add(world, "/dev/loop5", kill_zone=0)
         with self.assertRaisesRegex(TranscendSysError, "already in pool"):
@@ -703,7 +744,7 @@ class JournalKindTests(unittest.TestCase):
     def test_the_gate_lets_only_add_and_status_past_a_pending_add(self):
         with tempfile.TemporaryDirectory() as tmp:
             ops.save_state(tmp, rj.POOL, self.add_state())
-            with mock.patch.object(ops, "refresh_device_paths"):
+            with mock.patch.object(ops, "refresh_device_paths"), mock.patch.object(ops, "_is_mounted", return_value=False):
                 for flags in ({}, {"allow_replace": True}):
                     with self.subTest(**flags), self.assertRaisesRegex(TranscendSysError, "--device /dev/loop5"):
                         ops._load_operational_state(tmp, rj.POOL, True, **flags)
@@ -738,6 +779,80 @@ class JournalKindTests(unittest.TestCase):
                 ext._occupants_online(world.saved, journal, helpers)
             with self.assertRaisesRegex(TranscendSysError, "mdadm --detail failed"):
                 ext._reconcile_recycled_target(world.saved, d1, "/dev/loop9", "s9", rj.POOL, active)
+
+    def test_a_zone_that_has_an_earlier_disk_is_saved_before_the_next_one_takes_its_place(self):
+        """The widening or opening ends with the slice of the disk that the command began with, as Btrfs uses the array already."""
+        def member(did):
+            return {"drive_id": did, "part_path": f"/dev/loop{int(did[1:]) + 1}p1", "part_num": 1}
+        for kind in ("widen", "unlock"):
+            for holder in ("d4", "d5"):
+                zone = {"zone_idx": 7, "md_path": f"/dev/md/{POOL}_z7", "members": [member("d0")]}
+                state = {"pool": POOL, "zones": [zone] if kind == "widen" else [], "drives": [{"drive_id": did, "partitions": [
+                    {"part_num": 1, "part_path": member(did)["part_path"], "zone_idx": None}]} for did in ("d4", "d5")]}
+                journal = {"old_id": None, "new_id": "d5", "previous_ids": ["d4"], "done": [], "steps": [{"kind": kind, "zone_idx": 7, "part_num": 1}]}
+                saves, taken = [], []
+                def work(z=None, **_):
+                    if z is None:
+                        state["zones"].append(zone)
+                    zone["members"].append(member(holder))
+                    return True
+                def take_over(*, z, giver, **_):
+                    [saved] = saves[-1]["zones"]
+                    taken.append((giver, [m["drive_id"] for m in saved["members"]], [d["partitions"][0]["zone_idx"] for d in saves[-1]["drives"]]))
+                    z["members"][-1] = member("d5")
+                with self.subTest(kind=kind, holder=holder), mock.patch.object(ext, "_occupants_online", return_value={}), mock.patch.object(ext, "_take_over", take_over), \
+                        mock.patch.object(ext, "_widen_step", work), mock.patch.object(ext, "_unlock_step", work), \
+                        mock.patch.object(ext.recovery_names, "begin_replace"), mock.patch.object(ext, "_lost_member", return_value=None), \
+                        mock.patch.object(ext, "require_names"), mock.patch.object(ext, "run_cmd"), mock.patch.object(ext, "md_member_role", return_value="in_sync"):
+                    ext._apply_replace_zones(pool=POOL, state=state, journal=journal, parts=["/dev/loop6p1"], drive_rec=state["drives"][1], state_dir="/tmp",
+                                             helpers={"save_state": lambda *_: saves.append(copy.deepcopy(state)), "active_md_members": None})
+                    self.assertEqual(taken, [("d4", ["d0", "d4"], [7, None])] if holder == "d4" else [])
+                    self.assertEqual(([m["drive_id"] for m in saves[-1]["zones"][0]["members"]], saves[-1]["drives"][1]["partitions"][0]["zone_idx"]), (["d0", "d5"], 7))
+
+    def test_an_earlier_disk_is_in_service_in_a_zone_that_was_just_opened(self):
+        """Btrfs can use the array of an opened zone before the pool's file has the zone. Otherwise the next disk would be added beside the first one's slice."""
+        world = rj.World()
+        world.saved["drives"].append({"drive_id": "d4", "path": "/dev/loop5", "partitions": [{"part_num": 4, "part_path": "/dev/loop5p4"}]})
+        def online(**progress):
+            journal = {"old_id": None, "new_id": "d5", "previous_ids": ["d4"], "done": [], "steps": [{"kind": "unlock", "zone_idx": 7, "part_num": 4, **progress}]}
+            def active(md, strict=False):
+                return {"/dev/loop5p4"} if md.endswith("_z7") else world.active(md)
+            helpers = dict(world.helpers(), active_md_members=active, read_md_state=lambda md: {"present": True}, drive_present=lambda _path: True)
+            return ext._occupants_online(world.saved, journal, helpers)
+        self.assertEqual([online(open={"phase": "wiped"}), online(open={"phase": "created"}), online()], [{"d4": True}, {"d4": False}, {"d4": False}])
+
+    def test_an_array_that_is_to_grow_gets_a_lost_spare_back(self):
+        """The new disk was away for a moment after its slice was added. mdadm needs the spare to begin the reshape. Once that has begun, md is not disturbed."""
+        for role, width, uncertain, added in ((None, 3, True, True), ("faulty", 3, True, True), ("spare", 3, True, False), (None, 4, True, False), ("spare", 3, False, False)):
+            seen, roles = [], {"/dev/n1": role}
+
+            def run(argv, check=True, **_):
+                seen.append(argv[1:3] if argv[1] == "--add" else argv[1])
+                if "--remove" in argv or "--add" in argv:
+                    roles["/dev/n1"] = "spare" if "--add" in argv else None
+            progress = {"phase": "added", "level": "raid5", "width": 4, "transition": None}
+            with self.subTest(role=role, width=width, uncertain=uncertain), mock.patch.multiple(
+                    ops, run_cmd=run, md_member_role=lambda md, part: roles[part], read_md_state=lambda md: {"raid_disks": width}, _grow_reshape=lambda *_: seen.append("reshape"),
+                    btrfs_devid=lambda *_: 1, block_size_bytes=lambda _md: 0, require_names=mock.DEFAULT, _active_md_members=lambda md, strict: set()):
+                ops._widen_grow({}, {"md_path": "/dev/md9", "raid_level": "raid5", "members": []}, {}, "/dev/n1", "/mnt", "/tmp/bak", progress, lambda: None, uncertain)
+                self.assertEqual(seen[-3:], ["--zero-superblock", ["--add", "/dev/md9"], "reshape"] if added else ["reshape"])
+
+    def test_the_level_is_looked_at_again_only_until_the_array_has_grown(self):
+        """A command that goes on without a break knows what md has. And an array of three cannot change to another level any more."""
+        for phase, level, uncertain, changed in (("converted", "raid1", True, True), ("added", "raid1", True, True), ("converted", "raid5", True, False), ("added", "raid5", True, False),
+                                                 ("added", "raid1", False, False), ("grown", "raid1", True, False)):
+            seen, live = [], {"raid_disks": 2, "level": level}
+
+            def run(argv, check=True, **_):
+                seen.append(argv[-1] if argv[1] == "--grow" else argv[1])
+                live["level"] = "raid5" if "--level=5" in argv else live["level"]
+            progress = {"phase": phase, "level": "raid5", "width": 3, "transition": None}
+            with self.subTest(phase=phase, level=level, uncertain=uncertain), mock.patch.multiple(
+                    ops, run_cmd=run, md_member_role=lambda md, part: "spare", read_md_state=lambda md: dict(live), wait_md_idle=mock.DEFAULT, btrfs_devid=lambda *_: 1,
+                    _grow_reshape=lambda *_: seen.append(f"{live['level']} reshaped"), block_size_bytes=lambda _md: 0, require_names=mock.DEFAULT, _active_md_members=lambda md, strict: set()):
+                ops._widen_grow({}, {"md_path": "/dev/md9", "raid_level": "raid1", "members": []}, {}, "/dev/n1", "/mnt", "/tmp/bak", progress, lambda: None, uncertain)
+            conversions = [what for what in seen if what == "--level=5"]
+            self.assertEqual((conversions, seen[-1:]), (["--level=5"] * changed, [] if phase == "grown" else ["raid5 reshaped" if changed else f"{level} reshaped"]))
 
     def test_the_ids_an_add_holds_are_never_given_out(self):
         state = {"pool": rj.POOL, "drives": [{"drive_id": "d0"}], "next_drive_num": 1,
@@ -808,7 +923,7 @@ class ReshapeHelperTests(unittest.TestCase):
                 kernel.patches(stack)
                 stack.enter_context(mock.patch.object(ext, "registered", side_effect=lambda mnt, dev: dev in kernel.used))
                 progress = {"phase": "partitioned", "md_uuid": OLD_UUID}
-                build = lambda: ext._open_array({"mountpoint": MNT}, zone7, progress, lambda: None, uncertain, kernel.active)
+                build = lambda: ext._open_array({"mountpoint": MNT, "drives": []}, zone7, progress, lambda: None, uncertain, kernel.active)
                 if freed:
                     self.assertEqual(build(), os.path.realpath(zone7["md_path"]))
                 else:  # nothing can hold the slices of a zone that was never begun: that is an error, not a leftover
@@ -817,11 +932,11 @@ class ReshapeHelperTests(unittest.TestCase):
 
     def test_a_leftover_that_cannot_be_stopped_leaves_the_zones_array_as_it_is(self):
         zone = {"zone_idx": 7, "md_path": f"/dev/md/{POOL}_z7", "raid_level": "raid1", "span_bytes": 64 * MIB, "members": [{"part_path": "/dev/loop1p7"}]}
-        for module, build in ((ops, lambda: ops._create_widened(None, zone, zone, {"transition": None, "level": "raid1", "new_uuid": OLD_UUID}, True)),
-                              (ext, lambda: ext._open_array({"mountpoint": MNT}, zone, {"phase": "partitioned", "md_uuid": OLD_UUID}, lambda: None, True, set))):
-            with self.subTest(module=module.__name__), mock.patch.object(module, "stop_leftovers", side_effect=TranscendSysError("holds partitions")), \
-                    mock.patch.object(ext, "array_at", return_value=None), mock.patch.object(module, "stop_md_zone") as stop, \
-                    mock.patch.object(module, "create_md_zone") as create:
+        for module, build in ((ops, lambda: ops._create_widened({"drives": []}, zone, zone, {"transition": None, "level": "raid1", "new_uuid": OLD_UUID}, True)),
+                              (ext, lambda: ext._open_array({"mountpoint": MNT, "drives": []}, zone, {"phase": "partitioned", "md_uuid": OLD_UUID}, lambda: None, True, set))):
+            with self.subTest(module=module.__name__), mock.patch.object(ext, "stop_leftovers", side_effect=TranscendSysError("holds partitions")), \
+                    mock.patch.object(ext, "array_at", return_value=None), mock.patch.object(ext, "stop_md_zone") as stop, \
+                    mock.patch.object(module, "require_names"), mock.patch.object(module, "create_md_zone") as create:
                 with self.assertRaisesRegex(TranscendSysError, "holds partitions"):
                     build()
                 stop.assert_not_called()
@@ -839,11 +954,23 @@ class ReshapeHelperTests(unittest.TestCase):
                     open(os.path.join(tmp, md, "slaves", member), "w", encoding="utf-8").close()
             self.assertEqual(system.inactive_arrays_holding(["/dev/loop4p1", "/dev/loop4p2"]), ["/dev/md125"])
             self.assertEqual(system.inactive_arrays_holding(["/dev/loop7p1"]), [])
-            with mock.patch.object(system, "stop_md_zone") as stop:
+            for running, stopped in ((False, []), (True, ["/dev/md126"])):  # one that runs is only stopped where that is asked for
+                with self.subTest(running=running), mock.patch.object(system, "stop_md_zone") as stop, mock.patch.object(system.os.path, "exists", return_value=True):
+                    system.stop_leftovers(["/dev/loop4p2"], running=running)
+                    self.assertEqual([call.args[0] for call in stop.call_args_list], stopped)
+            with mock.patch.object(system, "stop_md_zone") as stop, mock.patch.object(system.os.path, "exists", return_value=True) as exists:
                 with self.assertRaisesRegex(TranscendSysError, "md125 holds partitions of this zone and also loop1p1;"):
                     system.stop_leftovers(["/dev/loop4p1", "/dev/loop4p2"])
                 stop.assert_not_called()
-                system.stop_leftovers(["/dev/loop4p1", "/dev/loop1p1", "/dev/loop4p2"])
+                for parts, beside in ((["/dev/loop4p1", "/dev/loop1p1", "/dev/loop4p2"], []), (["/dev/loop4p1"], ["/dev/loop1p1", "/dev/loop2p1"])):
+                    stop.reset_mock()
+                    system.stop_leftovers(parts, beside)
+                    stop.assert_called_once_with("/dev/md125")
+                system.stop_leftovers(["/dev/loop7p1"], ["/dev/loop1p1"])
+                stop.assert_called_once()  # an array with nothing of this zone stays
+                exists.side_effect = lambda path: path != "/dev/loop1p1"
+                stop.reset_mock()
+                system.stop_leftovers(["/dev/loop4p1"])
                 stop.assert_called_once_with("/dev/md125")
 
     def test_a_detached_command_runs_in_its_own_session_with_its_output_in_the_log(self):
@@ -926,7 +1053,8 @@ class BootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bak = os.path.join(tmp, f"{POOL}-grow-z0.bak")
             open(bak, "w", encoding="utf-8").close()
-            _, owned = self.boot(state, step["widen"], (0, fs), tmp=tmp)
+            with mock.patch.object(system, "MD_SYSFS", system.Path(tmp)):  # never the arrays of the machine that runs the tests
+                _, owned = self.boot(state, step["widen"], (0, fs), tmp=tmp)
         self.assertEqual(owned.call_args.kwargs["backup"], bak)
 
     def test_a_growing_array_that_udev_left_inactive_is_assembled_again_with_its_backup(self):
@@ -956,8 +1084,9 @@ class BootTests(unittest.TestCase):
                 detached.append(kwargs.get("log_path"))
             out = f"MD_NAME=h:{POOL}_z0\nMD_UUID=u\n"
             return CompletedProcess(argv, 0, out, "")
-        live = iter([{"present": False}, {"present": True, "real_dev": "/dev/md127"}])
+        live = iter([{"present": False, "real_dev": MD}, {"present": True, "real_dev": "/dev/md127"}])
         with mock.patch.object(assemble, "run_cmd", side_effect=run), \
+             mock.patch.object(system, "MD_SYSFS", system.Path("/dev/null")), \
              mock.patch.object(assemble, "read_md_state", side_effect=lambda _p: next(live)):
             assemble.assemble_owned_zone(POOL, z, ["/dev/loop1p1"], lambda *_a, **_k: {"/dev/loop1p1"}, False,
                                          backup="/var/lib/transcendraid/p-grow-z0.bak")
@@ -978,7 +1107,7 @@ class BootTests(unittest.TestCase):
         for uuid, expect in (("u", ["/dev/md126"]), ("other", [])):
             with self.subTest(uuid=uuid), \
                  mock.patch.object(ops, "assemble_owned_zone", return_value="/dev/md126") as owned, \
-                 mock.patch.object(ops, "partlabel_path", side_effect=labels.get), \
+                 mock.patch.object(ops, "partlabel_path", side_effect=lambda label, _own=None: labels.get(label)), \
                  mock.patch.object(ops.removal, "array_uuid", return_value=uuid), \
                  mock.patch.object(ops, "run_cmd", return_value=CompletedProcess([], 0, fs, "")):
                 self.assertEqual(ops._opening_boot_devices(state, {6: step}, True), expect)

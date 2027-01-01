@@ -6,12 +6,10 @@ import os
 from typing import Any, Callable
 
 from transcend_ops import DEFAULT_STATE_DIR
-from transcend_sys import TranscendSysError, run_cmd
+from transcend_sys import SYSTEMD_RUN_DIR, TranscendSysError, run_cmd
 
 # The timers' services check the pools in this directory. A wrapper that passes its own --state-dir names it here.
 TIMER_STATE_DIR_ENV = "TRANSCENDRAID_TIMER_STATE_DIR"
-# Present only while systemd is the init system (sd_booted(3)); absent in a chroot or a build container.
-SYSTEMD_RUN_DIR = "/run/systemd/system"
 UNIT_KINDS = ("monitor", "scrub")
 SYSTEMCTL_TIMEOUT_S = 120
 MAX_STEPS = 4

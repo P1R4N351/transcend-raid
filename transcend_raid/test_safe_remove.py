@@ -15,7 +15,7 @@ class SafeRemovalTests(TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.pool = "trtestremove"
-        self.drives = [{"drive_id": f"d{n}", "path": f"/dev/loop{n}", "status": "online"}
+        self.drives = [{"drive_id": f"d{n}", "path": f"/dev/loop{n}", "status": "online", "partitions": []}
                        for n in range(4)]
         self.zones = [
             {"zone_idx": z, "md_path": f"/dev/md/{self.pool}_z{z}", "raid_level": "raid5",
@@ -108,6 +108,20 @@ class SafeRemovalTests(TestCase):
         self.assertEqual(self.state["pending_remove"]["phase"], "evacuate")
         self.assertEqual(self.drives[0]["status"], "online")
 
+    def test_a_pool_that_is_too_full_is_told_the_way_on(self):
+        """The check before the first zone goes by a plan for the drives that stay. The zones that the pool has can be larger."""
+        full = "command failed (rc=1): btrfs device remove /dev/md1 /unused\nstderr: ERROR: error removing device '/dev/md1': No space left on device"
+        for error, way_on in ((full, "; the pool is too full to empty zone 1. Delete files or move them away, then run remove again. Until it has ended, the pool takes no other change"),
+                              (full.replace("No space left on device", "Input/output error"), "")):
+            with self.subTest(error=error[-30:]):
+                self.state.pop("pending_remove", None)
+                self.evacuate.side_effect = TranscendSysError(error)
+                with self.assertRaises(TranscendSysError) as raised:
+                    self.remove()
+                self.assertEqual(str(raised.exception), error + way_on)
+                self.assertEqual(self.state["pending_remove"]["phase"], "evacuate")
+                self.stop.assert_not_called()
+
     def test_failed_evacuation_readback_cannot_stop_or_clear_array(self):
         unchanged = [(i + 1, z["md_path"]) for i, z in enumerate(self.zones)]
         self.inventory.return_value = unchanged
@@ -115,6 +129,27 @@ class SafeRemovalTests(TestCase):
             self.remove()
         self.stop.assert_not_called()
         self.wipe.assert_not_called()
+
+    def test_a_zone_that_goes_on_is_built_again_before_the_others_are_given_up(self):
+        """A small drive and two large ones: all zones but the first have only the large ones. When one of these leaves, the first one has to be emptied into the others."""
+        def zone(idx, level, *drives):
+            return dict(self.zones[0], zone_idx=idx, md_path=f"/dev/md/{self.pool}_z{idx}", raid_level=level, raid_devices=len(drives), start_byte=idx << 26,
+                        members=[{"drive_id": f"d{d}", "part_path": f"/dev/loop{d}p{idx + 1}", "part_num": idx + 1} for d in drives])
+
+        def process(state, zone, *_):
+            order.append(zone["zone_idx"])
+            left = [m for m in zone["members"] if m["drive_id"] != "d0"]
+            return dict(zone, raid_level="raid1", raid_devices=2, members=left) if len(left) == 2 else None
+        for interrupted, expected in ((None, [0, 2, 1]), (1, [1, 0, 2]), (0, [0, 2, 1])):
+            with self.subTest(interrupted=interrupted):
+                order, zones = [], [zone(0, "raid5", 0, 1, 2), zone(1, "raid1", 0, 1), zone(2, "raid1", 0, 1)]
+                self.drives[0]["status"] = "online"
+                self.state.update(zones=zones, pending_remove={"drive_id": "d0", "zone_idx": interrupted, "uuid": "original", "phase": "rebuild"})
+                self.inventory.side_effect = lambda *_, **__: [(z["zone_idx"] + 1, z["md_path"]) for z in self.state["zones"]]
+                with patch.object(ops, "verify_remove_zone", return_value="original"), patch.object(resume, "process_zone", side_effect=process), \
+                        patch.object(ops.recovery_names, "advance_removal"), patch.object(resume, "remember_released_slice"), patch.object(ops.rebuild_alias, "require_own_names"):
+                    self.remove()
+                self.assertEqual((order, [z["zone_idx"] for z in self.state["zones"]]), (expected, [0]))
 
     def test_retry_refuses_an_array_whose_uuid_changed(self):
         self.state["pending_remove"] = {"drive_id": "d0", "zone_idx": 0, "uuid": "other-uuid"}

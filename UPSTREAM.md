@@ -1,10 +1,11 @@
 # Upstream
 
-`transcend_raid/` is TranscendRAID as of commit `49b98ac1787a31440c499152b56ab19f77affe00` of the PiSCES internal
-repository (path `skills/transcend-raid`): 0.2.0 beta 2's commit
-`71a55988cf150e29a83b5d8ee2b804bf1f5ac2d5`, with the pool timers and one more
-sentence in the guide on top.
-0.2.0 beta 1 was commit `1be51a34d1ee6214ec084185b3689daef863007a`, 0.1.x commit
+`transcend_raid/` is TranscendRAID as of commit `726aade04287da669013f65f1aef234cfd9d3c7b` of the PiSCES internal
+repository (path `skills/transcend-raid`): 0.2.0 beta 3's commit
+`49b98ac1787a31440c499152b56ab19f77affe00`, with the fixes for
+used disks, out-of-date copies and false alarms on top. 0.2.0 beta 2
+was commit `71a55988cf150e29a83b5d8ee2b804bf1f5ac2d5`, 0.2.0 beta 1 commit
+`1be51a34d1ee6214ec084185b3689daef863007a`, 0.1.x commit
 `230bc3c93c271a200abb20a33164dad63240dab3`.
 
 The import changes no behaviour except the device guard:
@@ -26,32 +27,33 @@ Packaging in this repository:
 
 For this version:
 
-- `1331 passed, 1 skipped` in the package build (Debian 13, Python 3.13.5,
-  pytest 8.3.5). The skipped test checks `SKILL.executive.md`, which this
-  repository leaves out. The suite also passes with unclosed files and
-  unraisable exceptions turned into errors.
-- `mutate_transcendraid.py`: each of its 1274 changes to the code makes the
-  suite fail, and the neutral change does not.
-- The package ran in a Debian 13 virtual machine (Linux 6.12, mdadm 4.4) with
-  virtio, NVMe and SATA disks. 0.2.0 beta 2 made the pool, and this version was
-  installed over it. Then: restarts; a disk late at boot; a disk lost while the
-  machine was off, and its return; an added disk; power failures during writes
-  on a healthy pool, with a disk missing at the next start, and with a disk
-  that never comes back; a disk that died in the running machine, repaired by
-  the timer; power failures during a replacement and at the moment a removal
-  takes an array out of the filesystem; a disk of an unusual size and a zone
-  split; the recovery procedure in `README.md`. All 75 checks passed, and every
-  synced file was intact, up to 1194 files.
-- On a fresh machine with this version alone, `init` started the pool's timers
-  without a restart. The first health check ran and passed, both on a machine
-  that had just started and on one that had been up longer. `assemble` by hand
-  started the timers. A pool in another state directory left them alone, also
-  when it was destroyed. `destroy`, as text and with `--json`, stopped and
-  disabled them and cleared a failed monitor run. After a restart they stayed
-  off. All 13 checks passed. On 0.2.0 beta 2 the same run fails 11 of them.
+- `2315 passed, 1 skipped` in the package build (Debian 13, Python 3.13.5,
+  pytest 8.3.5, mdadm 4.4, btrfs-progs 6.14). The skipped test checks
+  `SKILL.executive.md`, which this repository leaves out. The suite also passes
+  with unclosed files and unraisable exceptions turned into errors.
+- `mutate_transcendraid.py`: each of its 3110 changes to the code makes the
+  suite fail, and the neutral change does not. Up to 0.2.0 beta 3 this could
+  not show a gap: one test compares the source text with the table of changes,
+  so it failed for every change. The checker now leaves such tests out while a
+  change is in place. Beta 3's result, 1274 of 1274, was checked again this
+  way and holds.
+- Virtual machines (Debian 13, Linux 6.12, mdadm 4.4; virtio, NVMe and SATA
+  disks): 107 runs passed every check, 6,371 in all. They unplug drives and
+  exchange disks while commands work, kill commands, cut the power, and start
+  the machine again with other sets of drives. Then they compare the files and
+  the state of the pool, and in many steps the parity. 14 of the runs used the
+  code of this version, the others development versions shortly before it. The
+  faults that such runs showed are fixed in this version, except the limits
+  that `README.md` names.
+- A simulation of md, mdadm and the disks (not in this repository): 123,000
+  random histories of commands, interruptions, and lost, returned and exchanged
+  disks, and 47,629 systematic ones in which drives drop out at every step
+  while a nearly full pool is changed. No file was lost. 48 of the random ones
+  did not end by themselves. Each was looked at, and none is a fault of the
+  program: for example, a part of the pool had lost more drives than it can do
+  without.
 
-From 0.2.0 beta 2. Since then the code changed in `transcendraid.py`, and
-`transcend_timers.py` was added:
+From 0.2.0 beta 2:
 
 - `set-redundancy` ran in virtual machines on loop devices (Linux 7.0), with md
   `start_ro` set to 0 and to 1. It was killed after each of its 82 commands,
@@ -63,9 +65,9 @@ From 0.2.0 beta 2. Since then the code changed in `transcendraid.py`, and
   72 ended as intended. The same test on 0.2.0 beta 1 failed 8 of 12.
 - These runs were made on commit `3f47a819`, which added the record. The later
   commits changed `monitor`, `replace` and the order in which `reprotect`
-  empties zones, added `destroy`, and made `init`, `assemble` and
-  `destroy` start and stop the pool's timers; `transcend_convert.py` is
-  unchanged.
+  empties zones, added `destroy`, made `init`, `assemble` and `destroy` start
+  and stop the pool's timers, and added the handling of old arrays. In
+  `transcend_convert.py` only the source of two status sentences changed.
 - A second reviewer ran these in a virtual machine (Linux 7.0): `destroy` on a
   healthy pool and on a pool with a detached drive; the `monitor` alert for a
   due scrub; a replacement beside another drive's unused partition; a partition

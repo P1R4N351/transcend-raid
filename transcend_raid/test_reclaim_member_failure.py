@@ -21,6 +21,21 @@ class ReclaimMemberFailureTests(ReleasedPartitionFixture):
         self.assertIsNone(self.part["zone_idx"])
         self.add.assert_not_called()
 
+    def test_a_released_slice_is_not_taken_when_a_second_one_is_missing(self):
+        """d0 lost contact for a moment, after d2 had been lost: it is attached, but md has put its slice out. The zone is built again, whether or not the receipt is stale."""
+        self._release()
+        self.zone["members"].append({"drive_id": "d0", "part_num": 2, "part_path": "/dev/loop0p2"})
+        self.zone["raid_devices"], self.guids["d0"] = 3, "guid-d0"
+        self.live.update(raid_disks=3, degraded=2)
+        for uuid in ("same-md", "newer-md"):
+            with self.subTest(uuid=uuid):
+                self.uuid.return_value = uuid
+                self.sigs.update({"/dev/loop0p2": uuid, "/dev/loop3p2": uuid})
+                before = deepcopy(self.state)
+                self.assertIs(self._prepare(), False)
+                self.assertEqual((self.state, self.receipts), (before, []))
+                self.add.assert_not_called()
+
     def test_foreign_signature_during_pending_reclaim_preserves_reservation(self):
         self._release()
         self.assertTrue(self._prepare())
@@ -245,11 +260,12 @@ class ReclaimMemberFailureTests(ReleasedPartitionFixture):
         with (patch.object(ops, "_load_operational_state", return_value=self.state),
               patch.object(ops, "_drive_present", return_value=True),
               patch.object(ops, "_collect_zone_views", return_value=([], 0, 0)),
-              patch.object(ops, "_is_mounted", return_value=True), patch.object(ops, "btrfs_usage", return_value=usage)):
+              patch.object(ops, "_is_mounted", return_value=True), patch.object(ops, "btrfs_usage", return_value=usage),
+              patch.object(rebind, "_partition_inventory", return_value=[])):  # os.close is a mock here, so a real lsblk would never end
             result = ops.cmd_status(pool=self.state["pool"], state_dir="/tmp", loop_only=True)
             with self.assertRaisesRegex(ops.TranscendSysError, "headroom"):
                 ops._check_shrink_headroom(pool=self.state["pool"], state=self.state, surviving_ids=self.survivors,
-                                           mountpoint=self.state["mountpoint"], margin=0.9)
+                                           mountpoint=self.state["mountpoint"], margin=0.9, emptied={lower["zone_idx"]})
         self.assertEqual(result["quarantined_bytes"], self.part["span_bytes"])
         self.assertEqual([(p["drive_id"], p["part_num"]) for p in result["quarantined_slices"]], [("d1", 2)])
         self.assertEqual(result["unprotected_tail_bytes"], 0)
@@ -258,7 +274,7 @@ class ReclaimMemberFailureTests(ReleasedPartitionFixture):
             self.assertEqual(loss["post_reprotect_usable_bytes"], expected)
             self.assertFalse(loss["can_auto_reprotect"])
 
-    def test_ddr_second_loss_preserves_the_still_blank_claimant_as_one_available_tail(self):
+    def _ddr_zone(self):
         self.state["redundancy"] = "ddr"
         self.zone.update(raid_level="raid6", raid_devices=4)
         self.live.update(level="raid6", raid_disks=4)
@@ -276,6 +292,46 @@ class ReclaimMemberFailureTests(ReleasedPartitionFixture):
             self.survivors.add(did)
         self._release()
         self.assertTrue(self._prepare())
+
+    def _another_loss(self, slots, later):
+        """d4 drops out of the zone, before the repair is started again or while md fills the slice of d1. md says which slots are in sync."""
+        self._ddr_zone()
+        self._fallback_devices()
+        def drops_out(*_):
+            self.active.remove("/dev/loop4p2")
+            self.live["degraded"] = 1
+        if later:
+            self.idle.side_effect = drops_out
+        else:
+            self.active.add("/dev/loop1p2")
+            self.sigs["/dev/loop1p2"] = "same-md"
+            drops_out()
+        with patch.object(reclaim.quarantine, "_sync_slots", return_value=slots) as filled:
+            ended = reclaim.finish(self.state, self.active_fn, self.save, self.headroom)
+        filled.assert_called_once_with("/dev/md126", {"/dev/loop1p2"}, 4)
+        self.assertEqual(self.add.call_count, later)
+        self.assertNotIn("pending_reclaim", self.receipts[-1])
+        self.assertEqual(self.receipts[-1], self.state)
+        return ended
+
+    def test_a_slice_that_md_has_filled_ends_this_repair_also_when_another_drive_has_dropped_out(self):
+        """That one is a loss of its own: replace takes its own disk or another one for it, or the zone is built again. Before, only the drive that had been lost first could be
+        replaced, and with single redundancy that was refused as well."""
+        self.assertTrue(self._another_loss({1}, later=False))
+        self.assertEqual({m["drive_id"] for m in self.zone["members"]}, {"d1", "d3", "d4", "d5"})
+        self.assertEqual((self.part["zone_idx"], self.part.get("released_partuuid"), self.part.get("reclaim_failed")), (1, None, None))
+        self.evacuate.assert_not_called()
+
+    def test_it_does_too_when_that_happens_while_md_fills_the_slice(self):
+        self.assertTrue(self._another_loss({1}, later=True))
+        self.evacuate.assert_not_called()
+
+    def test_a_slice_that_is_not_filled_does_not_end_it(self):
+        self.assertFalse(self._another_loss(set(), later=False))
+        self.evacuate.assert_called_once()
+
+    def test_ddr_second_loss_preserves_the_still_blank_claimant_as_one_available_tail(self):
+        self._ddr_zone()
         self.claim.reset_mock()
         failed = next(m for m in self.zone["members"] if m["drive_id"] == "d4")
         self.active.remove(failed["part_path"])

@@ -45,10 +45,13 @@ finish in time, nothing is written in that run.
 
 Only roster slices are read or written. A slice of a lost or failed drive and a replace-handoff
 placeholder are left alone.
+
+A journal can also begin in phase clear, with a zone that a removal has emptied and could not build again (take_over).
 """
 import errno
 import os
 import re
+import sys
 from contextlib import contextmanager
 
 import transcend_member_faults as faults
@@ -61,7 +64,7 @@ import transcend_returning_alias as returning
 from transcend_assemble import assemble_owned_zone
 from transcend_math import select_zone_geometry
 from transcend_sys import (MD_SYSFS, SETTLE_S, SETTLE_UDEV, TranscendSysError, _probe_lsblk, _read_mounts, create_md_zone,
-                           operation_timeout_seconds, partlabel_path, read_md_state, run_cmd, stop_md_zone, wait_md_idle)
+                           operation_timeout_seconds, own_label, partlabel_path, read_md_state, run_cmd, stop_md_zone, wait_md_idle)
 
 KEY = "pending_reprotect"
 REFUSAL = "pending zone reprotection; run reprotect first"
@@ -105,7 +108,7 @@ def _roster(zone, journal):
 
 def _label(state, member):
     """Current node behind the member's GPT label, or None while the slice is not attached."""
-    path = partlabel_path(f"{state['pool']}_{member['drive_id']}_p{member['part_num']}")
+    path = partlabel_path(*own_label(state, member["drive_id"], member["part_num"]))
     return path if path and os.path.exists(path) else None
 
 
@@ -203,13 +206,12 @@ def _parked(md_path):
 
 
 def _displaced(md_path):
-    """What an inactive array that holds a zone's name can be, and the way out of each. The second way out was
-    measured by hand on the stale-boot device run. The tool does not tell the two apart here, so it names both."""
-    return (f"an inactive array holds the name {md_path} (see /run/mdadm/map); inspect it. If it is the zone's own "
-            "array, it lacks members: do not clear them; bring its drives back and run assemble. If it is old metadata "
-            f"of this pool while the zone's array runs under another name, such as {md_path}_0, stop it and clear its "
-            f"member with mdadm --zero-superblock; then unmount the pool, stop the pool's arrays ({md_path}_0 among "
-            "them), run assemble and run reprotect again")
+    """What to do about an inactive array that holds a zone's name. assemble tells an old one from the zone's own; here
+    the tool does not, so it names both."""
+    return (f"an inactive array holds the name {md_path} (see /run/mdadm/map). Run assemble: it stops an old array and gives "
+            "its name to the zone's own; then run this command again. If an inactive array holds the name even then, inspect "
+            "it. The zone's own array lacks members: do not clear them; bring its drives back and run assemble. An array of "
+            "something else: stop it with mdadm --stop, or detach its disks, and run assemble")
 
 
 def _devinfo(fsid):
@@ -327,9 +329,45 @@ def begin(state, zone, surviving_ids, active_fn, save, redundancy=None):
     save()
 
 
+def _taken_over(state, zone, pending, surviving_ids):
+    """The journal for a zone that a removal has emptied, or None when the removal did not note the identity of each slice that is left. It knows every array that the
+    removal can have made of these slices. The last one can be whole, or show which slice md has put out."""
+    known = pending.get("parts") or {}
+    parts = {m["drive_id"]: known.get(m["drive_id"]) for m in zone["members"] if m["drive_id"] in surviving_ids and not m.get("quarantined_slot")}
+    if not parts or not all(parts.values()):
+        return None
+    earlier = [pending.get("new_uuid"), *(made["recovery_uuid"] for made in pending.get("superseded_recoveries") or [])]
+    journal = {"zone_idx": zone["zone_idx"], "uuid": pending["uuid"], "phase": "clear", "parts": parts, "roster": sorted(parts), "fsid": pending["fsid"],
+               "remaining": dict(pending["remaining"]), "superseded": [uuid for uuid in earlier if uuid]}
+    last, ids = pending.get("recovery_uuid"), pending.get("recovery_member_ids") or []
+    if last:
+        journal.update(recovery_uuid=last, recovery_member_ids=list(ids), joined={did: last for did in ids if did in parts})
+    _leave_out(journal, _note_faults(state, zone, None, pending["uuid"]))
+    return journal
+
+
+def take_over(state, surviving_ids, drive_present_fn, save, error):
+    """Go on with a zone that a removal has emptied, when the removal's own repair could not build it (error). That one always builds on the same attached drives, also when
+    md puts the slice of one of them out every time. The removal is given up, as in every repair. A zone that is still in the filesystem is left to the removal's journal."""
+    pending = state["pending_remove"]
+    zone = next(z for z in state["zones"] if z["zone_idx"] == pending["zone_idx"])
+    journal = _taken_over(state, zone, pending, surviving_ids)
+    if journal is None or removal._membership(state, zone, journal):
+        raise error
+    state["btrfs_uuid"] = journal["fsid"]
+    _prove_evacuated(state, zone, journal)
+    print(f"zone {zone['zone_idx']}: the removal is given up. The repair begins again, and leaves out a drive that fails. The first try ended with: {error}", file=sys.stderr, flush=True)
+    removal._sync_orphan_partitions(state, pending["drive_id"], drive_present_fn)
+    state["zones"] = [dict(zone, members=_roster(zone, journal)) if z is zone else z for z in state["zones"]]
+    del state["pending_remove"]
+    state[KEY] = journal
+    save()
+
+
 def _check_name(state, zone, device):
-    """The name may also be reserved for an old array of this pool, which the rebuild stops. Any other array that has it
+    """The name may also be reserved for an old array of this pool, which is stopped here or by the rebuild. Any other array that has it
     is refused before the first step."""
+    rebuild_alias.free_names(state, [zone["md_path"]])
     for other in sorted(rebuild_alias.name_holders(zone["md_path"]) - {device}):
         if _array_state(other) != "inactive" or not _pool_leftover(state, zone, {}, other):
             raise TranscendSysError(f"{zone['md_path']} leads to {device}, but mdadm reserves the name for {other}, which is not "
@@ -663,7 +701,7 @@ def _pool_leftover(state, zone, journal, device):
     for drive in state["drives"]:
         for part in drive["partitions"]:
             if (drive["drive_id"], part["part_num"]) not in enrolled:
-                path = partlabel_path(f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}")
+                path = partlabel_path(*own_label(state, drive["drive_id"], part["part_num"]))
                 free.update([os.path.basename(path)] if path else [])
     slaves = _slaves(device)
     return bool(slaves) and slaves <= free
@@ -1395,6 +1433,10 @@ def _set_statuses(state, statuses):
             drive["status"] = statuses[drive["drive_id"]]
 
 
+def _listed(state):
+    return {m["drive_id"] for z in state["zones"] for m in z["members"]}
+
+
 def journal_saver(state, save):
     """Saves made for the journal keep the drive statuses the state file had when it was loaded. A status that
     this run only derived from what is attached now (a drive found absent or failed) becomes durable when no
@@ -1433,10 +1475,14 @@ def journal_saver(state, save):
         return result
 
     def plain():
-        listed = {m["drive_id"] for z in state["zones"] for m in z["members"]}
+        listed = _listed(state)
         durable.update({did: status for did, status in loaded_statuses(state).items()
                         if did not in derived or did not in listed})
         tails[:] = [dict(tail) for tail in persist()]  # what a step saved on purpose is the new baseline
 
-    persist.settle, persist.observe, persist.plain = durable.update, observe, plain
+    def gone():
+        """Whether a drive that no zone lists any more was found lost, and the file does not have it yet."""
+        return any(status != durable.get(did) for did, status in loaded_statuses(state).items() if did in derived - _listed(state))
+
+    persist.settle, persist.observe, persist.plain, persist.gone = durable.update, observe, plain, gone
     return persist

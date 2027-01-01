@@ -27,7 +27,8 @@ class Kernel(ExitStack):
         self.degraded = degraded
         self.needs_degraded, self.refuses, self.stubborn, self.busy = needs_degraded, refuses, stubborn, busy
         self.lost, self.mounted, self.calls = list(lost), mounted, []
-        self.enter_context(mock.patch.object(half, "run_cmd", side_effect=self.command))
+        for module in (half, assemble):
+            self.enter_context(mock.patch.object(module, "run_cmd", side_effect=self.command))
         self.enter_context(mock.patch.object(half, "_mounted_fsid", side_effect=lambda _: self.mounted))
         self.enter_context(mock.patch.object(half, "_lost", side_effect=lambda _: len(self.lost)))
         self.enter_context(mock.patch.object(half, "_mounted_degraded", side_effect=lambda _: self.degraded))
@@ -175,7 +176,7 @@ class KernelListTests(unittest.TestCase):
 
     def test_only_a_mount_of_this_pool_counts(self):
         for found, expected in (("fs", True), ("other", False), (None, False)):
-            with mock.patch.object(half, "run_cmd"), mock.patch.object(half, "_mounted_fsid", return_value=found):
+            with mock.patch.object(half, "run_cmd"), mock.patch.object(half, "show_to_btrfs"), mock.patch.object(half, "_mounted_fsid", return_value=found):
                 self.assertIs(half._mount_degraded(MOVING, "/m", DEVICES), expected)
 
 
@@ -201,7 +202,7 @@ class AssembleTests(unittest.TestCase):
             args[-1].append("a note")
             return "fs"
 
-        def boot(_state, _parts, _dir, _loop, start, _warnings):
+        def boot(_state, _parts, _old, _dir, _loop, start, _warnings):
             start.idle.add(4)
             return list(DEVICES), {}
         with ExitStack() as stack:

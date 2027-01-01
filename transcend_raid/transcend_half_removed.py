@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 
-from transcend_assemble import MountFailed, _mounted_fsid
+from transcend_assemble import MountFailed, _mounted_fsid, show_to_btrfs
 from transcend_sys import TranscendSysError, operation_timeout_seconds, run_cmd
 
 MOUNTS = Path("/proc/self/mountinfo")
@@ -56,7 +56,7 @@ def _mounted_degraded(mountpoint):
 
 def _mount_degraded(state, mountpoint, devices):
     """Whether the kernel mounts the pool for writing without the devices that are away."""
-    run_cmd(["btrfs", "device", "scan", *devices])
+    show_to_btrfs(devices)
     run_cmd(["mount", "-t", "btrfs", "-o", "degraded", devices[0], mountpoint], check=False, timeout=operation_timeout_seconds())
     return _mounted_fsid(mountpoint) == state["btrfs_uuid"]
 

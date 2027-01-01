@@ -9,6 +9,16 @@ import transcend_remove_resume as removal
 from transcend_sys import TranscendSysError, read_md_state, run_cmd, wait_md_idle
 
 
+def refusal(state):
+    """Why another command has to wait, and what to do when this repair has too few drives or too little room."""
+    receipt = state["pending_reclaim"]
+    lost, fallback = receipt.get("displaced"), receipt.get("fallback") or {}
+    text = f"a repair of zone {receipt['zone_idx']} is unfinished: run reprotect first"
+    if lost and fallback.get("phase", "evacuate") == "evacuate" and not (fallback.get("recovery_uuid") or state.get("pending_remove")):
+        text += f". If that ends with an error, put a new disk in the place of {lost['drive_id']}: run `replace --old {lost['drive_id']} --new <disk>`"
+    return text
+
+
 def _registered_id(state, zone):
     fsid = state.get("btrfs_uuid")
     if not fsid or removal._mounted_fsid(state["mountpoint"]) != fsid:
@@ -89,6 +99,8 @@ def prepare(state, zone, survivors, active_fn, save):
                "devid": _registered_id(state, zone), "md_uuid": part["released_md_uuid"]}
     current_uuid = removal.array_uuid("--detail", zone["md_path"])
     live, active, path, signs = _check_array(state, zone, dict(receipt, md_uuid=current_uuid), members, active_fn)
+    if live["degraded"] > 1:
+        return False  # another slice has dropped out, too. One is not enough then, and the zone is built again
     if current_uuid != receipt["md_uuid"]:
         if active != set(signs) - {path}:
             raise TranscendSysError("cannot verify current members for stale released-slice receipt")
@@ -251,11 +263,16 @@ def finish(state, active_fn, save, check_headroom=None):
     if receipt.get("fallback"):
         return _finish_fallback(state, zone, receipt, active_fn, save, check_headroom)
     members = zone["members"]
-    live, active, path, signs = _check_array(state, zone, receipt, members, active_fn)
-    if _needs_fallback(members, active, path, signs):
+    claimant = next(m for m in members if m["drive_id"] == receipt["drive_id"])
+    def without_another(live, active, path, signs):
+        """Another slice is out as well. If md has filled the released one, this repair is done, and the zone has lost a drive like any other. Otherwise it is built again."""
+        if path in active and quarantine._sync_slots(live["real_dev"], {path}, zone["raid_devices"]):
+            return _complete(state, claimant, save)
         _start_fallback(state, zone, receipt, active, signs, save)
         return _finish_fallback(state, zone, receipt, active_fn, save, check_headroom)
-    claimant = next(m for m in members if m["drive_id"] == receipt["drive_id"])
+    live, active, path, signs = _check_array(state, zone, receipt, members, active_fn)
+    if _needs_fallback(members, active, path, signs):
+        return without_another(live, active, path, signs)
     if path not in active:
         if live["degraded"] != 1 or live["sync_action"] != "idle":
             raise TranscendSysError("released-slice recovery slot is unavailable")
@@ -271,10 +288,13 @@ def finish(state, active_fn, save, check_headroom=None):
     wait_md_idle(live["real_dev"])
     live, active, path, signs = _check_array(state, zone, receipt, members, active_fn)
     if _needs_fallback(members, active, path, signs):
-        _start_fallback(state, zone, receipt, active, signs, save)
-        return _finish_fallback(state, zone, receipt, active_fn, save, check_headroom)
+        return without_another(live, active, path, signs)
     if live["degraded"] or live["sync_action"] != "idle" or path not in active:
         raise TranscendSysError("released-slice recovery did not finish with the expected MD members")
+    return _complete(state, claimant, save)
+
+
+def _complete(state, claimant, save):
     _retire_receipt(_part(state, claimant))
     del state["pending_reclaim"]
     save()

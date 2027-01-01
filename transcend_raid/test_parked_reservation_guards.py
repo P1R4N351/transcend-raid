@@ -92,7 +92,7 @@ class ParkedReservationTests(TestCase):
                 f.signatures_before_create[path] = None
                 return Mock(returncode=0)
             return original(command, **kwargs)
-        with patch.object(removal, "run_cmd", side_effect=clear_or_read):
+        with patch.object(removal, "run_cmd", side_effect=clear_or_read), patch.object(system, "MD_SYSFS", Path("/dev/null")):  # never the arrays of this machine
             with self.assertRaisesRegex(StopIteration, "replacement would now be created"):
                 f.rebuild_parked_owner()
         self.assertEqual(clears, [path])

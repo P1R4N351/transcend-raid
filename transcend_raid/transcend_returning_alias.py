@@ -110,7 +110,8 @@ def remember(state, zone, updated, journal):
 def _verify(state, zone, binding, roster, active_fn, actual):
     import transcend_rebuild_alias as alias
     device, uuid, records, scan = binding
-    if retired._mounted_members(state, actual) != roster or alias._verify_members(state, zone, device, records, active_fn, roster) != uuid:
+    mounted = {path for path, _ in roster.values()}
+    if retired._mounted_members(state, actual, mounted) != roster or alias._verify_members(state, zone, device, records, active_fn, roster) != uuid:
         raise TranscendSysError("mounted roster or recovery candidate changed during name restoration")
     if scan:
         alias._registered_id(state, zone, device, uuid, roster, actual)

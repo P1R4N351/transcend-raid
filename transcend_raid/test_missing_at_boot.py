@@ -15,6 +15,7 @@ from unittest import mock
 import transcend_assemble as assemble
 import transcend_late_drives as late
 import transcend_ops as ops
+import transcend_rebuild_alias as alias
 import transcend_sys as system
 import transcendraid as cli
 from transcend_sys import TranscendSysError
@@ -68,8 +69,9 @@ class HeldSlicesTests(unittest.TestCase):
 
     def assemble(self, *slices):
         zone = {"zone_idx": 3, "md_path": "/dev/md/" + NAME, "members": []}
-        live = lambda _: {"present": (self.sysfs / "md3").exists(), "real_dev": "/dev/md3"}
-        active = lambda *_, **__: {f"/dev/{name}" for name in os.listdir(self.sysfs / "md3" / "slaves")}
+        live = lambda path: {"present": (self.sysfs / node(path)).exists(), "real_dev": "/dev/" + node(path)}
+        node = lambda path: "md3" if path == zone["md_path"] else os.path.basename(path)
+        active = lambda device, **_: {f"/dev/{name}" for name in os.listdir(self.sysfs / node(device) / "slaves")}
         with mock.patch.object(assemble, "read_md_state", side_effect=live), mock.patch.object(system.os.path, "exists", side_effect=self.exists):
             return assemble.assemble_owned_zone("trtestboot", zone, list(slices), active, False)
 
@@ -90,6 +92,13 @@ class HeldSlicesTests(unittest.TestCase):
         self.assertEqual(self.assemble("/dev/sda1", "/dev/sdb1"), "/dev/md3")
         self.assertEqual(self.held(), {"md3": ["sda1", "sdb1"]})
 
+    def test_a_disk_that_was_unplugged_since_does_not_keep_it(self):
+        """md still lists its slice, but nobody can read that one."""
+        self.array("md127", "inactive", "sda1", "sdb1")
+        (self.sysfs / "md127" / "slaves" / "sdx1").symlink_to("../../../gone/sdx1")
+        self.assertEqual(self.assemble("/dev/sda1", "/dev/sdb1"), "/dev/md3")
+        self.assertEqual(self.held(), {"md3": ["sda1", "sdb1"]})
+
     def test_an_array_that_holds_anything_else_is_left_alone(self):
         for header in ((NAME, OTHER), ("another_z3", UUID), None):
             with self.subTest(header=header):
@@ -102,7 +111,9 @@ class HeldSlicesTests(unittest.TestCase):
     def test_an_array_that_runs_or_holds_other_slices_is_not_stopped(self):
         self.array("md126", "inactive", "sdc1", "sdd1")
         self.array("md127", "clean", "sda1", "sdb1")
-        self.assertIsNone(self.assemble("/dev/sda1", "/dev/sdb1"))
+        with mock.patch.object(alias, "take_name", return_value=None) as take:
+            self.assertEqual(self.assemble("/dev/sda1", "/dev/sdb1"), "/dev/md127", "it is the zone's, under another name")
+        self.assertEqual((take.call_count, take.call_args.args[1]), (1, "/dev/md127"))
         self.assertEqual(self.held(), {"md126": ["sdc1", "sdd1"], "md127": ["sda1", "sdb1"]})
 
     def test_an_array_that_goes_away_meanwhile_is_no_error(self):

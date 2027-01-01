@@ -42,7 +42,14 @@ class Kernel:
             (made_dir(disk / "slaves") / name).touch()
         (disk / "dev").write_text(f"{rdev[0]}:{rdev[1]}\n")
         (made_dir(disk / "md") / "sync_action").write_text(sync + "\n")
-        (disk / "md" / "reshape_position").write_text("none\n")
+        for name, value in (("reshape_position", "none"), ("resync_start", "none"), ("degraded", "0")):
+            (disk / "md" / name).write_text(value + "\n")
+        (disk / "md" / "array_state").write_text("clean\n")
+        for name in slaves:
+            member = made_dir(disk / "md" / f"dev-{name}")
+            (member / "state").write_text("in_sync\n")
+            (member / "slot").write_text("0\n")
+            (made_dir(member / "block") / "dev").touch()
         self.nodes["/dev/" + md] = os.makedev(*rdev)
 
     def detail(self):
@@ -178,6 +185,14 @@ class CreateTests(Fixture):
         self.k.at_sleep[2] = lambda: sync.write_text("idle\n")
         self.assertEqual(self.create(), "/dev/md127")
         self.assertEqual(self.k.sleeps, 2, "two polls of a resyncing array, then idle")
+
+
+    def test_a_disk_that_takes_no_write_is_told_with_what_to_do(self):
+        """mdadm names the partition. Every other error of mdadm is passed on as it is."""
+        for said, more in (("mdadm: Failed to write metadata to /dev/c1", "[.] A disk may have failed: .* unplug that drive first[.] Do not unplug it if .*: copy the files "), ("mdadm: Array name /dev/md/x is in use already.", "$")):
+            self.k.on_create = mock.Mock(side_effect=tsys.TranscendSysError("command failed (rc=1): mdadm --create /dev/md/x\nstderr: " + said))
+            with self.subTest(said), self.assertRaisesRegex(tsys.TranscendSysError, "(?s)^command failed .*" + said.replace(".", "[.]") + more):
+                self.create()
 
 
 class DetailTests(Fixture):
@@ -403,6 +418,26 @@ class WaitTests(Fixture):
         self.k.at_sleep[2] = lambda: position.write_text("none\n")
         self.wait()
         self.assertEqual(self.k.sleeps, 2)
+
+    def test_an_array_that_fails_in_the_middle_of_a_reshape_is_not_waited_for(self):
+        """Both old drives drop out. md goes on with the reshape when the array is assembled again, and a command may wait for days. Until then md says that it
+        reshapes the array, although it does nothing. An array that has failed without a reshape is no matter of this function."""
+        for says in ("reshape", "idle", "frozen"):
+            with self.subTest(says=says):
+                self.setUp()
+                self.k.array(sync="reshape")
+                md = self.tmp / "block" / "md127" / "md"
+
+                def put(**files):
+                    for name, value in files.items():
+                        (md / name).write_text(value + "\n")
+                put(reshape_position="1024", level="raid5", raid_disks="3 (2)")
+                self.k.at_sleep[2] = lambda: put(sync_action=says, array_state="broken")
+                with self.assertRaisesRegex(TranscendSysError, "^/dev/md127 has failed: too many of its members have dropped out, .* Restart the machine with all drives attached"):
+                    self.wait()
+                self.assertEqual(self.k.sleeps, 2)
+        put(sync_action="idle", reshape_position="none")
+        self.wait()
 
     def test_a_short_wait_reads_a_node_that_appears_by_its_deadline(self):
         self.k.at_sleep[4] = self.k.array

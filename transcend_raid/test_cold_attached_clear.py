@@ -34,7 +34,7 @@ class ColdAttachedClearTests(TestCase):
         self.replace(successor, "MD_SYSFS", new=root)
         self.replace(successor.quarantine, "_holders", side_effect=lambda p: self.holders.get(p, set()))
         self.replace(successor, "_read_mounts", return_value=set())
-        self.replace(removal, "partlabel_path", side_effect=lambda label: self.paths[label.split("_")[-2]])
+        self.replace(removal, "partlabel_path", side_effect=lambda label, _own=None: self.paths[label.split("_")[-2]])
         self.guids = {p: d + "-guid" for d, p in self.paths.items()}
         self.uuids = {p: "committed" for p in self.roles}
         self.blank = '[]'

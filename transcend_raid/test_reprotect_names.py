@@ -198,7 +198,7 @@ class CopyWorld(World):
         self.zeroed = []
         super().__init__(*args, **kwargs)
 
-    def label(self, name):
+    def label(self, name, _own=None):
         path = super().label(name)
         if path and int(name[len(POOL) + 2:].split("_p")[0]) in self.copied:
             raise AmbiguousLabelError(f"2 partitions are labeled {name}: {path}, /dev/loop9p1; detach the copy")
@@ -299,7 +299,7 @@ class JournalLookupTests(unittest.TestCase):
         self.signed = {f"/dev/loop{n}p2": "new-1" if n < 2 else "older-1" if n == 4 else "old-1" for n in range(6)}
         stack = self.enterContext(ExitStack())
         put = lambda module, name, **kw: stack.enter_context(patch.object(module, name, **kw))
-        put(alias, "partlabel_path", side_effect=lambda label: "/dev/loop" + label[3] + "p2")
+        put(alias, "partlabel_path", side_effect=lambda label, _own=None: "/dev/loop" + label[3] + "p2")
         put(alias, "_md_identity", side_effect=lambda how, path, name: self.signed[path])
         put(alias.group, "layout", return_value=["raid6", 5])
         put(os.path, "exists", return_value=True)

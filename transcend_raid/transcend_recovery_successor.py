@@ -8,7 +8,7 @@ import transcend_rebuild_alias as alias
 import transcend_remove_resume as removal
 import transcend_retired as retired
 from transcend_assemble import _fields
-from transcend_sys import MD_SYSFS, TranscendSysError, _read_mounts, remove_stopped_zone_link, zone_link_snapshot
+from transcend_sys import MD_SYSFS, TranscendSysError, _read_mounts, own_label, remove_stopped_zone_link, same_name, zone_link_snapshot
 
 
 def _layouts(state, zone, pending):
@@ -38,8 +38,8 @@ def _layouts(state, zone, pending):
 
 def _component(state, zone, pending, layouts, member, drive_present):
     did = member["drive_id"]
-    label = f"{state['pool']}_{did}_p{member['part_num']}"
-    path = removal.partlabel_path(label)
+    label, own = own_label(state, did, member["part_num"])
+    path = removal.partlabel_path(label, own)
     if not path or not os.path.exists(path):
         drive = next(d for d in state["drives"] if d["drive_id"] == did)
         if drive_present(drive["path"]):
@@ -59,7 +59,7 @@ def _component(state, zone, pending, layouts, member, drive_present):
         if not target or did not in {m["drive_id"] for m in target["members"]}:
             raise TranscendSysError("component UUID is not enrolled in its recovery generation")
         info = _fields(removal.run_cmd(["mdadm", "--examine", "--export", path]).stdout)
-        if (info.get("MD_UUID") != sig or info.get("MD_NAME", "").rsplit(":", 1)[-1] != os.path.basename(zone["md_path"])
+        if (info.get("MD_UUID") != sig or not same_name(info.get("MD_NAME", ""), os.path.basename(zone["md_path"]))
                 or info.get("MD_LEVEL") != target["raid_level"] or info.get("MD_DEVICES") != str(target["raid_devices"])):
             raise TranscendSysError("recovery component name, UUID or recorded geometry changed")
     return path, sig, next(iter(holders), None)
@@ -159,8 +159,7 @@ def _verify_sibling_losses(state, zone, did, active_members):
                 continue
             path = os.path.realpath(member["part_path"])
             live = removal.read_md_state(sibling["md_path"])
-            label = f"{state['pool']}_{did}_p{member['part_num']}"
-            if (removal.partlabel_path(label) != path or not live["present"] or live.get("degraded", -1) < 1
+            if (removal.partlabel_path(*own_label(state, did, member["part_num"])) != path or not live["present"] or live.get("degraded", -1) < 1
                     or live.get("sync_action") != "idle" or (live.get("level"), live.get("raid_disks")) !=
                     (sibling["raid_level"], sibling["raid_devices"])):
                 raise TranscendSysError("could not establish a stable failed sibling on the attached drive")
@@ -274,6 +273,7 @@ def _settle(state, zone, pending, drive_present, active_members, selected, curre
         rows, _, _ = inspect()
         path, sig, holder = rows[did]
         if sig in prior and not holder:
+            removal._last_look(pending, [{"drive_id": did, "part_path": path}])  # inspect() has looked at the others since
             removal.run_cmd(["mdadm", "--zero-superblock", path])
             if removal._member_md(path) is not None:
                 raise TranscendSysError("superseded recovery signature survived clearing")

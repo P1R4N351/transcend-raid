@@ -161,6 +161,7 @@ class World(ExitStack):
 
     def _install_tool(self, put):
         """The command layer and the shared helpers: state file, mount, md map, labels, Btrfs listing."""
+        put(storage, "MD_SYSFS", new=pathlib.Path("/dev/null"))  # never the arrays of the machine that runs the tests
         put(ops, "pool_lock", return_value=nullcontext())
         put(ops, "load_state", side_effect=lambda *_: deepcopy(self.saved))
         put(ops, "save_state", side_effect=self.save)
@@ -242,7 +243,7 @@ class World(ExitStack):
             return drive not in self.detached
         return path.startswith("/dev/md") and self.group(path) is not None
 
-    def label(self, name):
+    def label(self, name, _own=None):
         drive, part = name[len(POOL) + 1:].split("_p")
         path = f"/dev/loop{drive[1:]}p{part}"
         if path in self.lingering_labels:
@@ -356,7 +357,9 @@ class World(ExitStack):
         """Complete only while the kernel lists exactly the saved zones other than the journaled one."""
         if not self.devinfo:
             raise FileNotFoundError("/sys/fs/btrfs/fsid-restart/devinfo")
-        owner = (state.get(rezone.KEY) or {}).get("zone_idx")
+        if state.get("btrfs_uuid") != FSID:
+            return None
+        owner = (state.get(rezone.KEY) or state.get("pending_remove") or {}).get("zone_idx")
         expected = {z["md_path"] for z in state["zones"] if z["zone_idx"] != owner}
         return {1: ("a", "b")} if set(self.registered.values()) == expected and not self.missing_device else None
 
@@ -647,7 +650,7 @@ def fail_in_place(world, drive):
     slices = {p for p in world.signs if p.startswith(f"/dev/loop{drive}p")}
     world.detached.discard(drive)
     world.forbidden |= slices
-    for array in world.arrays.values():
+    for array in filter(None, world.arrays.values()):
         array["members"] -= slices
         array["faulty"] |= slices
 
@@ -2260,7 +2263,7 @@ class ReprotectRestartTests(RestartCase):
                     return False
                 return world.attached(path)
 
-            def label(name):
+            def label(name, _own=None):
                 return None if hidden and name.startswith(f"{POOL}_d3_p") else world.label(name)
 
             def headroom(**kwargs):
@@ -2310,7 +2313,7 @@ class ReprotectRestartTests(RestartCase):
                 self.assertEqual(degraded, {0, 1, 2})
                 self.assertEqual(state["drives"][3]["status"], "online")
                 if path == "/dev/loop99":
-                    self.assertIn(((f"{POOL}_d3_p1",), {}), labels.call_args_list)
+                    self.assertIn(f"{POOL}_d3_p1", [call.args[0] for call in labels.call_args_list])
 
     def test_paused_balance_without_report_refuses_begin_without_saving(self):
         with World() as world:
@@ -3240,21 +3243,16 @@ class GuardTests(RestartCase):
             self.assertEqual(state, before)
             self.assertEqual(world.effects, [])
 
-    def test_displacement_instructions_stop_both_arrays_before_assemble(self):
-        # Clearing the inactive claimant alone leaves the suffixed recovery array holding its members. The inactive
-        # array may also be the zone's own one that lacks members, as after a boot without them: its members must
-        # never be cleared, so the text says so before it gives the way out for old metadata.
+    def test_the_way_out_of_a_taken_name_is_assemble_and_never_clears_a_member(self):
+        # The inactive array may be the zone's own one that lacks members, as after a boot without them.
         path = md(1)
-        text = rezone._displaced(path)
         self.assertEqual(
-            text,
-            f"an inactive array holds the name {path} (see /run/mdadm/map); inspect it. If it is the zone's own array, "
-            "it lacks members: do not clear them; bring its drives back and run assemble. If it is old metadata of this "
-            f"pool while the zone's array runs under another name, such as {path}_0, stop it and clear its member with "
-            f"mdadm --zero-superblock; then unmount the pool, stop the pool's arrays ({path}_0 among them), run "
-            "assemble and run reprotect again",
+            rezone._displaced(path),
+            f"an inactive array holds the name {path} (see /run/mdadm/map). Run assemble: it stops an old array and gives its name "
+            "to the zone's own; then run this command again. If an inactive array holds the name even then, inspect it. The zone's "
+            "own array lacks members: do not clear them; bring its drives back and run assemble. An array of something else: stop it "
+            "with mdadm --stop, or detach its disks, and run assemble",
         )
-        self.assertLess(text.index("do not clear them"), text.index("--zero-superblock"))
 
 
 class StatusAndBootTests(unittest.TestCase):
@@ -3300,6 +3298,7 @@ class StatusAndBootTests(unittest.TestCase):
 
     def test_status_counts_a_zone_whose_name_an_inactive_array_holds_as_missing(self):
         state = make_state("sdr")
+        self.enterContext(patch.object(storage, "MD_SYSFS", pathlib.Path("/dev/null")))
         healthy = {"present": True, "real_dev": md(0), "level": "raid5", "raid_disks": 4, "degraded": 0, "sync_action": "idle"}
         def read(path):
             if path == md(1):
@@ -3332,9 +3331,8 @@ class StatusAndBootTests(unittest.TestCase):
             # The holder is known to mdadm's map only; no /dev/md link points at it (the stale-add device log).
             with patch.object(rezone, "_array_state", side_effect=lambda dev: "inactive" if dev == "/dev/md127" else "clean"):
                 with self.assertRaisesRegex(TranscendSysError, r"unidentified Btrfs device during removal.*an inactive array holds the "
-                                                               r"name /dev/md/trtestrestart_z1 .*then unmount the pool, stop the pool's "
-                                                               r"arrays \(/dev/md/trtestrestart_z1_0 among them\), run assemble and run "
-                                                               r"reprotect again$"):
+                                                               r"name /dev/md/trtestrestart_z1 .*\. Run assemble: it stops an old array and "
+                                                               r"gives its name to the zone's own; .* and run assemble$"):
                     rezone._registered(state, zone, journal)
             with patch.object(rezone, "_array_state", return_value="clean"):
                 with self.assertRaisesRegex(TranscendSysError, r"^unidentified Btrfs device during removal: \['/dev/md123'\]$"):
@@ -3403,7 +3401,7 @@ class StatusAndBootTests(unittest.TestCase):
                 raise TranscendSysError("wipefs failed")
             return signs[path]
         blkid = MagicMock(returncode=0, stdout=f"TYPE=btrfs\nLABEL={POOL}\nUUID={FSID}\n")
-        def label(name):
+        def label(name, _own=None):
             drive, part = name[len(POOL) + 1:].split("_p")
             return f"/dev/loop{drive[1:]}p{part}"
         with patch.object(rezone, "assemble_owned_zone", side_effect=assemble), patch.object(resume, "_member_md", side_effect=sign), \
@@ -3475,7 +3473,7 @@ class StatusAndBootTests(unittest.TestCase):
     def test_leftover_is_only_what_the_pool_made_and_no_zone_lists(self):
         state = make_state("sdr")
         state["zones"][2]["members"] = [m for m in state["zones"][2]["members"] if m["drive_id"] != "d2"]
-        label = lambda name: "/dev/loop" + name[len(POOL) + 2:].replace("_p", "p")
+        label = lambda name, _own=None: "/dev/loop" + name[len(POOL) + 2:].replace("_p", "p")
         zone = state["zones"][2]
         for slaves, expected in (({"loop2p3"}, True), ({"loop2p3", "loop1p3"}, False), ({"sdz3"}, False), (set(), False)):
             with self.subTest(slaves=slaves), patch.object(rezone, "_slaves", return_value=slaves), \
@@ -3642,6 +3640,18 @@ class JournalConsumerTests(unittest.TestCase):
         saver()
         self.assertEqual(writes[-1][0]["d2"], "removed")
         self.assertEqual(writes[-1][1], ["d1"])
+
+    def test_journal_saver_says_when_a_lost_drive_has_left_the_pool_and_that_is_not_saved(self):
+        """The last save of a command is only for that. A drive that a zone still lists can be attached again."""
+        state = {"zones": [{"members": [{"drive_id": "d0", "part_num": 1}]}], "drives": [{"drive_id": did, "status": "online"} for did in ("d0", "d1")], "unprotected_tails": []}
+        saver = rezone.journal_saver(state, lambda: None)
+        lost = lambda did: saver.observe(lambda view: next(d for d in view["drives"] if d["drive_id"] == did).update(status="removed"))
+        said = [saver.gone()]
+        for did in ("d0", "d1"):
+            lost(did)
+            said.append(saver.gone())
+        saver.plain()
+        self.assertEqual([*said, saver.gone()], [False, False, True, False])
 
     def test_journal_saver_keeps_each_tail_of_a_passing_absence_once_and_none_that_a_step_took(self):
         state = make_state("sdr")

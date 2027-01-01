@@ -236,7 +236,7 @@ class RepairTests(Pool):
     def test_the_headroom_check_counts_the_zone_without_the_recorded_slice(self):
         faults.record_failures(self.state, self.zone, {("d2", 5)}, "md_faulty", "old")
         seen = []
-        with mock.patch.object(ops, "_quarantine_bound", side_effect=lambda s, ids, loss, blocked: seen.append(blocked) or loss), \
+        with mock.patch.object(ops, "_bound_by_zones", side_effect=lambda s, ids, loss, blocked, emptied: seen.append(blocked) or loss), \
                 mock.patch.object(ops, "btrfs_usage", return_value={"used_bytes": 0}):
             ops._check_shrink_headroom(pool="trtest", state=self.state, surviving_ids={"d1", "d2", "d3", "d4"},
                                        mountpoint="/pool", margin=0.9)
@@ -254,7 +254,7 @@ class StatusTests(Pool):
                                 ("btrfs_usage", lambda _m: {"device_size_bytes": 0, "used_bytes": 0, "free_est_bytes": 0}),
                                 ("_collect_zone_views", lambda *_a: ([], 0, 0)), ("_collect_drive_views", lambda _d: (online, [])),
                                 ("_removal_report", lambda *_a: {}),
-                                ("_quarantine_bound", lambda s, ids, loss, b: blocked.append(set(b)) or loss)):
+                                ("_bound_by_zones", lambda s, ids, loss, b, emptied: blocked.append(set(b)) or loss)):
                 stack.enter_context(mock.patch.object(ops, name, value))
             status = ops.cmd_status(pool="trtest", state_dir="/s", loop_only=True)
         self.assertEqual(status["md_failed_slices"], [{"drive_id": "d2", "part_num": 5, "zone_idx": 4, "reason": "md_faulty"}])
@@ -266,7 +266,7 @@ class PendingRemovalTests(Pool):
     def test_the_recovery_survivors_leave_a_recorded_slice_out(self):
         faults.record_failures(self.state, self.zone, {("d2", 5)}, "md_faulty", "old")
         with mock.patch.object(resume, "read_md_state", return_value={"present": False}), \
-                mock.patch.object(resume, "partlabel_path", side_effect=lambda label: str(self.tmp / label)):
+                mock.patch.object(resume, "partlabel_path", side_effect=lambda label, _own=None: str(self.tmp / label)):
             for member in self.members:
                 (self.tmp / f"trtest_{member['drive_id']}_p5").touch()
             survivors = resume._surviving_zone_members(self.state, self.zone, lambda _p: True, None)

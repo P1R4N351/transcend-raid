@@ -33,6 +33,16 @@ def _path(did, num):
     return part_path(DISKS[did], num) + ("#detached-d2" if did == "d2" else "")
 
 
+def whole_state():
+    """pool_state() before d2 failed."""
+    state = pool_state()
+    drive = next(d for d in state["drives"] if d["drive_id"] == "d2")
+    drive.update(status="online", path=DISKS["d2"])
+    for slot in [*drive["partitions"], *(m for z in state["zones"] for m in z["members"])]:
+        slot["part_path"] = slot["part_path"].replace("#detached-d2", "")
+    return state
+
+
 def pool_state():
     """d0..d3. Zones 0 and 1 hold all four drives and zone 2 holds d1..d3; partition n of a drive is in zone n-1.
     d2 has failed and is detached."""
@@ -57,6 +67,7 @@ def pool_state():
 
 class World:
     """The kernel's view of the arrays, the disks' partition tables and the saved state."""
+    state_dir = "/tmp"
 
     def __init__(self, state=None):
         self.saved = copy.deepcopy(state or pool_state())
@@ -66,7 +77,7 @@ class World:
         self.tables = {}
         self.labels = {}
         self.exchanges = {}
-        self.attached = {"/dev/loop1", "/dev/loop2", "/dev/loop4", "/dev/loop5", "/dev/loop6"}
+        self.attached = {"/dev/loop1", "/dev/loop2", "/dev/loop4", "/dev/loop5", "/dev/loop6"} | {d["path"] for d in self.saved["drives"] if "#" not in d["path"]}
         self.arrays = {}
         for zone in self.saved["zones"]:
             self.arrays[zone["md_path"]] = {m["part_path"]: "in_sync" for m in zone["members"] if "#detached-" not in m["part_path"]}
@@ -92,7 +103,8 @@ class World:
         """What md does while the tool waits: exchanges finish, spares rebuild into missing places."""
         members = self.arrays[real_md]
         for old, new in self.exchanges.pop(real_md, []):
-            members[new], members[old] = "in_sync", "faulty"
+            if members.get(new) == "replacement":
+                members[new], members[old] = "in_sync", "faulty"
         width = next(z["raid_devices"] for z in self.saved["zones"] if z["md_path"] == real_md)
         for part in sorted(p for p, r in members.items() if r == "spare"):
             if len(self.active(real_md)) < width:
@@ -109,11 +121,22 @@ class World:
             raise Killed(argv)
         return CompletedProcess(argv, rc, "", "")
 
+    def needs(self, real_md, part):
+        """Every zone is a raid5, which can do without one member."""
+        there = self.active(real_md)
+        return part in there and len(there) < next(z["raid_devices"] for z in self.saved["zones"] if z["md_path"] == real_md)
+
     def _manage(self, real_md, verb, rest):
         members = self.arrays[real_md]
-        if verb == "--add":
+        if verb == "--add" and "--replace" in rest:
+            old, new = rest[rest.index("--replace") + 1], rest[0]
+            assert members.get(old) == "in_sync" and new not in members, rest
+            members[new] = "replacement"
+            self.exchanges.setdefault(real_md, []).append((old, new))
+        elif verb == "--add":
             members[rest[0]] = "spare"
-        elif verb == "--fail" and rest[0] in members:
+        elif verb == "--fail" and rest[0] != "detached" and rest[0] in members:
+            assert not self.needs(real_md, rest[0]), "the array fails without it"
             members[rest[0]] = "faulty"
         elif verb == "--remove" and rest[0] != "detached":
             if members.get(rest[0]) == "in_sync":
@@ -125,7 +148,8 @@ class World:
             self.exchanges.setdefault(real_md, []).append((rest[0], rest[2]))
         return 0
 
-    def write_table(self, dev, slices, *, label_prefix, partuuids):
+    def write_table(self, dev, slices, *, label_prefix, seen, partuuids):
+        assert seen == self.validate(dev, loop_only=True, allow_wipe_signatures=True)[1:], "as it was checked"
         self.tables[dev] = {part_path(dev, n): guid for n, guid in enumerate(partuuids, start=1)}
         self.labels[dev] = label_prefix
         if self.kill and self.kill(["sfdisk", dev]):
@@ -135,6 +159,9 @@ class World:
     def validate(self, dev, *, loop_only, allow_wipe_signatures=False):
         if self.tables.get(dev) and not allow_wipe_signatures:
             raise TranscendSysError(f"{dev}p1 carries signature 'linux_raid_member'; pass --force-wipe if intended")
+        return self.enrolled(dev, loop_only=loop_only)
+
+    def enrolled(self, dev, *, loop_only):
         return dev, 384 * MIB, os.path.basename(dev)
 
     def inventory(self):
@@ -161,14 +188,15 @@ class World:
     def replace(self, new_device, old="d2", force_wipe=False, helpers=None):
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(ext, "run_cmd", self.run))
+            stack.enter_context(mock.patch.object(ext.rebind, "_partition_inventory", return_value=[]))
             stack.enter_context(mock.patch.object(ext, "md_member_role", self.role))
+            stack.enter_context(mock.patch.object(ext, "needs_member", self.needs))
             stack.enter_context(mock.patch.object(ext, "wait_md_idle", self.settle))
             stack.enter_context(mock.patch.object(ext, "write_gpt_partitions", self.write_table))
             stack.enter_context(mock.patch.object(ext, "validate_target_device", self.validate))
-            stack.enter_context(mock.patch.object(ext, "validate_enrolled_target",
-                                                  lambda dev, loop_only: (dev, 384 * MIB, os.path.basename(dev))))
+            stack.enter_context(mock.patch.object(ext, "validate_enrolled_target", self.enrolled))
             stack.enter_context(mock.patch.object(replacing, "disk_partuuids", lambda real: dict(self.tables.get(real, {}))))
-            return ext.cmd_replace_impl(pool=POOL, old_target=old, new_device=new_device, state_dir="/tmp",
+            return ext.cmd_replace_impl(pool=POOL, old_target=old, new_device=new_device, state_dir=self.state_dir,
                                         loop_only=True, force_wipe=force_wipe, helpers=helpers or self.helpers())
 
     def kill_after(self, verb, nth=1):
@@ -288,7 +316,7 @@ class JournalTests(unittest.TestCase):
         self.assertNotIn(replacing.KEY, state)
 
 
-class ReplaceFlowTests(unittest.TestCase):
+class FlowCase(unittest.TestCase):
     def _finished(self, world, new_id, retired):
         self.assertNotIn(replacing.KEY, world.saved)
         statuses = {d["drive_id"]: d["status"] for d in world.saved["drives"]}
@@ -301,6 +329,8 @@ class ReplaceFlowTests(unittest.TestCase):
         self.assertEqual([p["zone_idx"] for p in record["partitions"]], [0, 1, 2])
         world.recorded_matches_kernel(self)
 
+
+class ReplaceFlowTests(FlowCase):
     def test_uninterrupted_replace_saves_the_journal_before_the_table_and_after_each_step(self):
         world = World()
         world.replace("/dev/loop5")
@@ -383,8 +413,7 @@ class ReplaceFlowTests(unittest.TestCase):
         world.kill = None
         world.commands.clear()
         world.replace("/dev/loop6")
-        verbs = [c[3] for c in world.commands if c[:2] == ["mdadm", "--manage"] and c[3] in ("--replace", "--add")]
-        self.assertEqual(verbs, ["--add", "--replace", "--add", "--replace", "--add"])
+        self.assertEqual(["--replace" in c for c in _adds(world)], [True, True, False])
         self._finished(world, "d5", ["d2", "d4"])
 
     def test_the_id_of_a_detached_first_disk_stays_spent(self):
@@ -400,24 +429,19 @@ class ReplaceFlowTests(unittest.TestCase):
         self.assertEqual(drive_ids.allocate(copy.deepcopy(world.saved), []), "d6")
 
     def test_a_hot_replace_interrupted_before_the_exchange_exchanges_on_resume(self):
-        state = pool_state()
-        for zone in state["zones"]:
-            for m in zone["members"]:
-                m["part_path"] = m["part_path"].replace("#detached-d2", "")
-        drive = next(d for d in state["drives"] if d["drive_id"] == "d2")
-        drive.update(status="online", path=DISKS["d2"])
-        for p in drive["partitions"]:
-            p["part_path"] = p["part_path"].replace("#detached-d2", "")
-        world = World(state)
-        world.attached.add(DISKS["d2"])
+        """Earlier versions added the slice with a command of its own. One that was stopped after it left a spare."""
+        world = World(whole_state())
         world.kill_after("--add")
         with self.assertRaises(Killed):
             world.replace("/dev/loop5")
+        self.assertEqual(world.role(f"/dev/md/{POOL}_z0", "/dev/loop5p1"), "replacement")
+        world.exchanges.clear()
+        world.arrays[f"/dev/md/{POOL}_z0"]["/dev/loop5p1"] = "spare"
         world.kill = None
         world.commands.clear()
         world.replace("/dev/loop5")
         replaced = [c for c in world.commands if "--replace" in c]
-        self.assertEqual(replaced[0][4:], ["/dev/loop3p1", "--with", "/dev/loop5p1"])
+        self.assertEqual(replaced[0][3:], ["--replace", "/dev/loop3p1", "--with", "/dev/loop5p1"])
         for zone in world.saved["zones"]:
             self.assertIsNone(world.role(zone["md_path"], part_path(DISKS["d2"], zone["zone_idx"] + 1)))
         self._finished(world, "d4", ["d2"])
@@ -431,33 +455,39 @@ class ReplaceFlowTests(unittest.TestCase):
         before = copy.deepcopy(world.saved)
         with self.assertRaisesRegex(TranscendSysError, "pending replace of d2"):
             world.replace("/dev/loop5", old="d1")
-        small = mock.patch.object(World, "validate", lambda self, dev, **kw: (dev, 300 * MIB, "small"))
-        with small, self.assertRaisesRegex(TranscendSysError, "smaller than the pending replace"):
-            world.replace("/dev/loop6")
+        needed = max(start + span for start, span in before["pending_replace"]["slices"]) // MIB + 4  # with the 4 MiB behind the last partition
+        for size in (300 * MIB, needed * MIB - 1):
+            small = mock.patch.object(World, "validate", lambda self, dev, **kw: (dev, size, "small"))
+            with small, self.assertRaisesRegex(TranscendSysError, f"/dev/loop6 is too small to go on with the unfinished replace: .* at least {needed} MiB$"):
+                world.replace("/dev/loop6")
         with self.assertRaisesRegex(TranscendSysError, "already active"):
             world.replace(DISKS["d1"])
         self.assertEqual(world.saved, before)
+        with mock.patch.object(World, "validate", lambda self, dev, **kw: (dev, needed * MIB, "fits")):
+            world.replace("/dev/loop6")
+        self.assertNotIn("pending_replace", world.saved)
 
     def test_slot_finish_guards(self):
         zone = copy.deepcopy(pool_state()["zones"][0])
         md = zone["md_path"]
-        quiet = dict(read_md_fn=lambda path: {"present": True, "degraded": 1, "sync_action": "idle"})
         with mock.patch.object(ext, "wait_md_idle"), mock.patch.object(ext, "run_cmd"), \
              mock.patch.object(ext, "md_member_role", side_effect=lambda real, part: "spare" if part.endswith("5p1") else None):
-            with self.assertRaisesRegex(TranscendSysError, "did not become an active member"):
-                ext._finish_slot(z=copy.deepcopy(zone), giver="d2", new_id="d4", new_part="/dev/loop5p1", part_num=1,
-                                 role="spare", online=False, other_live=set(), **quiet)
-        with mock.patch.object(ext, "wait_md_idle"), mock.patch.object(ext, "run_cmd"), \
-             mock.patch.object(ext, "md_member_role", return_value="in_sync"):
-            with self.assertRaisesRegex(TranscendSysError, "both active"):
-                ext._finish_slot(z=copy.deepcopy(zone), giver="d1", new_id="d4", new_part="/dev/loop5p1", part_num=1,
-                                 role="in_sync", online=True, other_live=set(), **quiet)
+            with self.assertRaisesRegex(TranscendSysError, f"^md did not fill /dev/loop5p1 in {md}. Its disk may have failed: "):
+                ext._finish_slot(state={}, z=copy.deepcopy(zone), giver="d2", new_id="d4", new_part="/dev/loop5p1", part_num=1,
+                                 online=False, other_live=set())
+        with mock.patch.object(ext, "wait_md_idle"), mock.patch.object(ext, "run_cmd") as run, \
+             mock.patch.object(ext, "md_member_role", return_value="in_sync"), mock.patch.object(ext, "needs_member", return_value=True), \
+             mock.patch.object(ext.rebind, "_partition_inventory", return_value=[{"path": m["part_path"]} for m in zone["members"]]):
+            with self.assertRaisesRegex(TranscendSysError, "^/dev/loop2p1 cannot leave zone 0, which would fail without it"):
+                ext._finish_slot(state={}, z=copy.deepcopy(zone), giver="d1", new_id="d4", new_part="/dev/loop5p1", part_num=1,
+                                 online=True, other_live=set())
+        run.assert_not_called()
         state = pool_state()
         state["drives"].append({"drive_id": "d4", "partitions": [{"part_num": 1, "part_path": "/dev/loop5p1"}]})
         journal = {"previous_ids": ["d4"]}
-        with mock.patch.object(ext, "run_cmd") as run, mock.patch.object(ext, "md_member_role", return_value="in_sync"):
+        with mock.patch.object(ext, "run_cmd") as run, mock.patch.object(ext, "md_member_role", return_value="in_sync"), mock.patch.object(ext, "wait_md_idle"):
             with self.assertRaisesRegex(TranscendSysError, "cannot take /dev/loop5p1"):
-                ext._drop_unrecorded(state, state["zones"][0], journal, 1)
+                ext._drop_unrecorded(state, state["zones"][0], journal, 1, "/dev/loop6p1")
         self.assertEqual([c.args[0][3] for c in run.call_args_list], ["--fail", "--remove"])
         self.assertEqual(md, zone["md_path"])
 
@@ -468,7 +498,7 @@ class ReplaceFlowTests(unittest.TestCase):
         widen = mock.MagicMock()
         step = {"kind": "widen", "zone_idx": 2, "part_num": 3}
         ext._widen_step(state=world.saved, z=zone, step=step, journal=journal, new_part="/dev/loop5p3",
-                        state_dir="/tmp", pool=POOL, helpers=world.helpers(widen=widen), online={})
+                        state_dir="/tmp", pool=POOL, helpers=world.helpers(widen=widen))
         self.assertEqual(widen.call_args.kwargs["new_drive_id"], "d4")
         self.assertIs(widen.call_args.kwargs["progress"], step["widen"])
         order = []
@@ -483,13 +513,117 @@ class ReplaceFlowTests(unittest.TestCase):
                        save_state=lambda *a: order.append(("save", copy.deepcopy(step.get("open", {})).get("phase"))))
         with mock.patch.object(ext, "_open_array", return_value="/dev/md7") as array:
             ext._unlock_step(state=world.saved, step=step, journal=journal, new_part="/dev/loop5p2", state_dir="/tmp",
-                             pool=POOL, helpers=helpers, online={})
+                             pool=POOL, helpers=helpers)
         # The plan is saved before the first tail partition, and each tail partition is saved at once.
         self.assertEqual(order, [("save", "planned"), ("ensure", "d1", 4, False), ("save", "planned"),
                                  ("ensure", "d3", 4, False), ("save", "planned"), ("save", "partitioned")])
         opened = array.call_args.args[1]
         self.assertEqual([m["part_path"] for m in opened["members"]], ["/dev/loop2p4", "/dev/loop4p4", "/dev/loop5p2"])
         self.assertEqual(world.saved["zones"][-1]["real_dev"], "/dev/md7")
+
+
+class MovedTests(FlowCase):
+    """The replace of d2 by /dev/loop5 was cut off, and md filled the slice in zone 0 by itself. Then the replace is moved to /dev/loop6. That slice can be the
+    last good copy by then."""
+    ZONE, FIRST, NEW = f"/dev/md/{POOL}_z0", "/dev/loop5p1", "/dev/loop6p1"
+
+    def filled(self, *dropped):
+        """So far. Members of the array can have dropped out since."""
+        world = World()
+        world.kill_after("--add")
+        with self.assertRaises(Killed):
+            world.replace("/dev/loop5")
+        world.kill = None
+        world.settle(self.ZONE)
+        self.assertEqual(world.role(self.ZONE, self.FIRST), "in_sync")
+        for part in dropped:
+            del world.arrays[self.ZONE][part]
+        world.commands.clear()
+        return world
+
+    def done(self, world):
+        """What was done to the array of zone 0, in order."""
+        return [command[3:] for command in world.commands if command[:3] == ["mdadm", "--manage", self.ZONE] and "detached" not in command]
+
+    LEAVES = [["--fail", FIRST], ["--remove", FIRST]]
+
+    def test_the_new_slice_is_filled_in_exchange_for_it(self):
+        world = self.filled()
+        world.replace("/dev/loop6")
+        self.assertEqual(self.done(world), [["--add", self.NEW], ["--replace", self.FIRST, "--with", self.NEW], *self.LEAVES])
+        self._finished(world, "d5", ["d2", "d4"])
+
+    def test_or_in_the_place_of_a_member_that_has_dropped_out(self):
+        """Without the slice of the first disk the array would fail."""
+        world = self.filled("/dev/loop1p1")
+        world.replace("/dev/loop6")
+        self.assertEqual(self.done(world), [["--add", self.NEW], *self.LEAVES])
+        self.assertEqual(world.active(self.ZONE), {"/dev/loop2p1", "/dev/loop4p1", self.NEW})
+
+    def test_a_move_that_is_cut_off_as_well_goes_on(self):
+        """After every command of the first zone, and with md's work done meanwhile or not."""
+        for dropped in ((), ("/dev/loop1p1",)):
+            for step in range(4 - len(dropped)):
+                for goes_on in (False, True):
+                    world, count = self.filled(*dropped), [0]
+
+                    def kill(argv):
+                        count[0] += argv[:3] == ["mdadm", "--manage", self.ZONE]
+                        return count[0] == step + 1
+                    world.kill = kill
+                    with self.subTest(dropped=dropped, step=step, goes_on=goes_on):
+                        with self.assertRaises(Killed):
+                            world.replace("/dev/loop6")
+                        world.kill = None
+                        if goes_on:
+                            world.settle(self.ZONE)
+                        world.replace("/dev/loop6")
+                        self.assertEqual(sum(command == ["--add", self.NEW] for command in self.done(world)), 1)
+                        self.assertEqual(world.active(self.ZONE), {f"/dev/loop{n}p1" for n in (1, 2, 4, 6)} - set(dropped))
+                        self.assertIsNone(world.role(self.ZONE, self.FIRST))
+
+    def test_a_third_disk_does_not_wait_for_a_copy_to_the_second_one(self):
+        world, third = self.filled(), "/dev/loop7p1"
+        world.kill_after("--replace")
+        with self.assertRaises(Killed):
+            world.replace("/dev/loop6")
+        world.kill = None
+        world.commands.clear()
+        world.replace("/dev/loop7")
+        self.assertEqual(self.done(world), [["--fail", self.NEW], ["--remove", self.NEW], ["--add", third], ["--replace", self.FIRST, "--with", third], *self.LEAVES])
+        self._finished(world, "d6", ["d2", "d4", "d5"])
+
+    def test_when_md_puts_the_new_slice_out_the_first_one_stays(self):
+        world = self.filled()
+
+        def settle(real_md):
+            world.exchanges.clear()
+            world.arrays[real_md][self.NEW] = "faulty"
+        with mock.patch.object(world, "settle", settle), self.assertRaisesRegex(
+                TranscendSysError, f"^md did not fill {self.NEW} in {self.ZONE}. Its disk may have failed: see the kernel log, "
+                                   "and run the command again, with another disk if it has$"):
+            world.replace("/dev/loop6")
+        self.assertEqual((world.role(self.ZONE, self.FIRST), self.done(world)), ("in_sync", [["--add", self.NEW]]))
+        world.commands.clear()
+        world.replace("/dev/loop6")
+        self.assertEqual(self.done(world), [["--remove", self.NEW], ["--add", self.NEW], ["--replace", self.FIRST, "--with", self.NEW], *self.LEAVES])
+        self._finished(world, "d5", ["d2", "d4"])
+
+    def test_a_slice_that_the_array_needs_is_never_taken_out(self):
+        """Also not by a widening, whose spare md can have given the place of a member that has failed. Only one that is attached can come back, and md can refuse it."""
+        zone = pool_state()["zones"][0]
+        out = [member["part_path"] for member in zone["members"]][:2]
+        for there in ([], out):
+            with self.subTest(there), mock.patch.object(ext, "needs_member", return_value=True) as needs, mock.patch.object(ext, "_add_slice") as add, \
+                    mock.patch.object(ext, "run_cmd") as run, mock.patch.object(ext, "wait_md_idle") as wait, \
+                    mock.patch.object(ext, "md_member_role", side_effect=lambda md, part: None if part in out else "in_sync"), \
+                    mock.patch.object(ext.rebind, "_partition_inventory", return_value=[{"path": part} for part in there]), self.assertRaisesRegex(
+                        TranscendSysError, f"^{self.FIRST} cannot leave zone 0, which would fail without it: too many other drives have dropped out of the zone. "):
+                ext._release_earlier_slice("state", zone, {"path": "grow", "phase": "added"}, self.FIRST)
+            run.assert_not_called()
+            self.assertEqual(add.call_args_list, [mock.call("state", self.ZONE, part, check=False) for part in there])
+            self.assertEqual(wait.call_count, len(there))
+            self.assertEqual({call.args for call in needs.call_args_list}, {(self.ZONE, self.FIRST)})
 
 
 class GateTests(unittest.TestCase):
@@ -543,7 +677,7 @@ class GateTests(unittest.TestCase):
                                 ("cmd_status", {}), ("run_cmd", None)):
                 stack.enter_context(mock.patch.object(ops, name, return_value=value))
             stack.enter_context(mock.patch.object(ops, "_resolve_zone_parts", side_effect=recorded))
-            stack.enter_context(mock.patch.object(ops, "partlabel_path", side_effect=labels.get))
+            stack.enter_context(mock.patch.object(ops, "partlabel_path", side_effect=lambda label, _own=None: labels.get(label)))
             stack.enter_context(mock.patch.object(ops, "_partuuid_of", side_effect=guids.get))
             stack.enter_context(mock.patch.object(ops, "assemble_owned_zone", side_effect=owned))
             stack.enter_context(mock.patch.object(ops.reclaim, "replay_quarantine"))

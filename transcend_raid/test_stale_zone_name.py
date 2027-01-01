@@ -45,7 +45,7 @@ class StaleZoneNameTests(TestCase):
         f.excluded = self.stale
         f.signatures = {self.stale: ["linux_raid_member"]}
         f.excluded_uuid = "old-uu"
-        f.mocks.enter_context(patch.object(rebuild_alias, "partlabel_path", side_effect=f.labels.get))
+        f.mocks.enter_context(patch.object(rebuild_alias, "partlabel_path", side_effect=lambda label, _own=None: f.labels.get(label)))
         f.mocks.enter_context(patch.object(rebuild_alias.group, "layout", return_value=["raid5", 3]))
         self.reserved = f.mocks.enter_context(patch.object(rebuild_alias, "_mapped_name_holder", return_value=(None, None)))
         f.mocks.enter_context(patch.object(removal, "run_cmd", side_effect=f.disk_probe))
@@ -317,6 +317,25 @@ class ReceiptWhileSyncingTests(TestCase):
         with patch.dict(self.f.md_state, sync_action="recover", degraded=1):
             self.assertEqual(self.restored(), ([], 1))
 
+    def test_names_are_given_back_while_a_step_of_an_add_is_unfinished(self):
+        """The add has emptied zone 5, or Btrfs has the array of a zone that is being opened and that the pool's file does not list yet. assemble knows which arrays it
+        has started with the pool's data. Without that, no zone got its name back while the lost drive was attached (measured on a machine)."""
+        f, other = self.f, "/dev/md77"
+        f.state["zones"].append({"zone_idx": 5, "md_path": "/dev/md/trtest_z5"})
+        f.md_uuids[other] = "another-uu"
+        retired = rebuild_alias.retired
+        f.roster.side_effect = f.read_roster
+        for mounted, started, given in (([f.device], [f.device], True), ([f.device, other], [f.device, other], True), ([f.device], [], False),
+                                        ([f.device], [f.device, other], False), ([f.device, other], [f.device], False), ([f.device, f.device], [f.device], False)):
+            with self.subTest(mounted=mounted, started=started), patch.multiple(
+                    removal, _mounted_fsid=lambda _path: f.state["btrfs_uuid"], _verify_recovery_fs_idle=lambda *_: None,
+                    btrfs_device_list=lambda *_, **__: [(9 + n, path) for n, path in enumerate(mounted)]), \
+                    patch.object(retired.storage, "verify_btrfs_kernel_roster") as kernel:
+                self.bind.reset_mock()
+                warnings = rebuild_alias.restore(f.state, {4: f.locate()}, f.active, started)
+                self.assertEqual((warnings, self.bind.call_count), ([], 1) if given else (["recovered MD names deferred: cannot prove the entire mounted device roster"], 0))
+                self.assertEqual(kernel.called, given)
+
     def test_only_members_that_the_receipt_knows_are_accepted_meanwhile(self):
         del self.receipt["parts"]["d4"]
         for action in ("idle", "resync"):
@@ -355,7 +374,8 @@ class ReservedNameTests(TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.map = self.tmp / "map"
-        for target, name, value in ((rebuild_alias, "MDADM_MAP", self.map), (rebuild_alias.quarantine, "MD_SYSFS", self.tmp)):
+        for target, name, value in ((rebuild_alias, "MDADM_MAP", self.map), (rebuild_alias.quarantine, "MD_SYSFS", self.tmp),
+                                    (rebuild_alias.rebind, "_partition_inventory", lambda: [])):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -364,7 +384,7 @@ class ReservedNameTests(TestCase):
             (self.tmp / md).mkdir()
             path = self.tmp / f"trtest_z{idx}"
             path.symlink_to("/dev/" + md)
-            self.zones.append({"zone_idx": idx, "md_path": str(path), "members": [{"drive_id": "d1"}],
+            self.zones.append({"zone_idx": idx, "md_path": str(path), "members": [{"drive_id": "d1", "part_num": idx + 1}],
                                "start_byte": (4 + 64 * idx) * MIB, "span_bytes": 64 * MIB})
         (self.tmp / "md126").mkdir()
         self.state = {"pool": "trtest", "redundancy": "sdr", "mountpoint": "/mnt/trtest", "min_zone_bytes": 64 * MIB,
@@ -393,20 +413,76 @@ class ReservedNameTests(TestCase):
         for rows in (gone + live, live + gone, gone):
             with self.subTest(rows=rows.count("\n")):
                 self.map.write_text(rows)
-                rebuild_alias.require_own_names(self.zones)
+                rebuild_alias.require_own_names(self.state, self.zones)
                 self.assertEqual(rebuild_alias._rebuild_name_holder(path)[0], "/dev/md121", "the link, or the row that agrees with it")
         self.map.write_text(live + live.replace("md121", "md126"))
         with self.assertRaisesRegex(TranscendSysError, "ambiguous"):
-            rebuild_alias.require_own_names(self.zones)
+            rebuild_alias.require_own_names(self.state, self.zones)
 
     def test_a_zone_may_be_rebuilt_under_a_name_that_is_free_or_its_own(self):
-        rebuild_alias.require_own_names(self.zones)
+        rebuild_alias.require_own_names(self.state, self.zones)
         for md in ("md121", "md99"):
             self.reserve(md)
-            rebuild_alias.require_own_names(self.zones)
+            rebuild_alias.require_own_names(self.state, self.zones)
         self.reserve("md126")
         with self.refused():
-            rebuild_alias.require_own_names(self.zones)
+            rebuild_alias.require_own_names(self.state, self.zones)
+
+    def test_an_old_array_of_a_drive_that_has_left_gives_the_name_back(self):
+        """The drive is attached again, and udev has made an array of its old slices, which waits for other members. mdadm would make no other array with its name. An array
+        that holds anything else is left alone: a slice that a zone lists, another pool's, or one that cannot be read. Nor is one that nobody can look into any of ours."""
+        own, strange = ("%s-0000-4000-8000-000000000000" % part for part in ("11111111", "99999999"))
+        self.state["drives"] = [{"drive_id": did, "path": f"/dev/{disk}", "partitions": [{"part_num": n, "part_path": f"/dev/{disk}p{n}", "partuuid": own} for n in (1, 2)]}
+                                for did, disk in (("d1", "loop1"), ("d4", "loop4"))]
+        for held, guid, freed in ((["loop4p2"], own, True), (["loop4p1", "loop4p2"], own, True), (["loop4p2"], None, True), (["loop4p2"], strange, False),
+                                  (["loop1p2"], own, False), (["loop1p2", "loop4p2"], own, False), (["loop4p2", "sdz1"], own, False), ([], own, False),
+                                  (["loop4p2", "gone"], own, True)):
+            slaves = self.tmp / "md126" / "slaves"
+            slaves.mkdir(parents=True)
+            for name in held:
+                (slaves / name).symlink_to("nowhere") if name == "gone" else (slaves / name).touch()
+            self.reserve("md126")
+            rows = [{"path": f"/dev/{disk}p{n}", "partlabel": f"trtest_{did}_p{n}", "partuuid": guid} for did, disk in (("d1", "loop1"), ("d4", "loop4")) for n in (1, 2)]
+            with self.subTest(held=held, guid=guid), patch.object(rebuild_alias.rebind, "_partition_inventory", return_value=[*rows, {"path": "/dev/sdz1"}]) as listed, \
+                    patch.object(rebuild_alias, "stop_md_zone", side_effect=lambda device: self.reserve("md121")) as stop:
+                if freed:
+                    rebuild_alias.require_own_names(self.state, self.zones)
+                    stop.assert_called_once_with("/dev/md126")
+                else:
+                    with self.refused():
+                        rebuild_alias.require_own_names(self.state, self.zones)
+                    stop.assert_not_called()
+                listed.assert_called_once()
+            for name in held:
+                (slaves / name).unlink()
+            slaves.rmdir()
+            (self.tmp / "md126").rmdir()
+
+    def test_so_does_what_is_left_of_the_zone_itself(self):
+        """The zone was emptied, and the command was cut off before it had saved that. Since then so many drives have gone that md cannot start the array any more, and udev has
+        made one of the others again. It waits. One that runs can be in use, and one that waits with a slice of another pool may be needed there."""
+        guid = "11111111-0000-4000-8000-000000000000"
+        self.state["drives"] = [{"drive_id": f"d{n}", "path": f"/dev/loop{n}", "partitions": [{"part_num": 2, "part_path": f"/dev/loop{n}p2", "partuuid": guid}]} for n in (1, 4)]
+        rows = [{"path": f"/dev/loop{n}p2", "partlabel": f"trtest_d{n}_p2", "partuuid": guid} for n in (1, 4)]
+        for number, (state, held, freed) in enumerate((("inactive", ["loop1p2"], True), ("inactive", ["loop1p2", "loop4p2"], True), ("inactive", ["loop1p2", "sdz1"], False),
+                                                       ("clean", ["loop1p2"], False), ("clean", ["loop4p2"], True))):
+            md = self.tmp / f"md13{number}"
+            (md / "slaves").mkdir(parents=True)
+            (md / "md").mkdir()
+            (md / "md" / "array_state").write_text(state)
+            for name in held:
+                (md / "slaves" / name).touch()
+            for waiting in (False, True):
+                self.reserve(md.name)
+                with self.subTest(state=state, held=held, waiting=waiting), patch.object(rebuild_alias.rebind, "_partition_inventory", return_value=[*rows, {"path": "/dev/sdz1"}]), \
+                        patch.object(rebuild_alias, "stop_md_zone") as stop:
+                    rebuild_alias.free_names(self.state, [self.zones[1]["md_path"]], waiting=waiting)
+                    self.assertEqual([call.args for call in stop.call_args_list], [(f"/dev/{md.name}",)] * (freed and not (waiting and state == "clean")))
+
+    def test_nobody_looks_for_old_slices_when_no_name_is_reserved(self):
+        with patch.object(rebuild_alias.rebind, "_partition_inventory") as listed:
+            rebuild_alias.free_names(self.state, [zone["md_path"] for zone in self.zones])
+            listed.assert_not_called()
 
     def test_add_refuses_before_it_partitions_the_new_drive(self):
         healthy = {"present": True, "degraded": 0, "sync_action": "idle"}
@@ -422,7 +498,7 @@ class ReservedNameTests(TestCase):
                 pool="trtest", state=self.state, old_id="d9", old_online=False, real_new="/dev/loop9", size_bytes=size_bytes,
                 other_live_parts=set(), read_md_state_fn=Mock(), active_md_members_fn=Mock())
         self.reserve("md126")
-        with patch.object(ops_ext, "verify_zone_healthy"):
+        with patch.object(ops_ext, "verify_zone_healthy"), patch.object(ops_ext, "_has_a_place", return_value=False):
             preflight(96 * MIB)  # reaches zone 0 only, whose name is its own
             with self.refused():
                 preflight(1 << 30)
@@ -463,10 +539,10 @@ class InitRecordsTheFilesystemTests(TestCase):
              patch.object(ops, "create_md_zone", side_effect=lambda *_a, **_kw: next(arrays)), \
              patch.object(ops, "run_cmd", return_value=Mock(returncode=0, stdout="", stderr="")) as cmd, \
              patch.object(ops, "_shared_fsid", return_value="11111111-2222-3333-4444-555555555555") as fsid, \
-             patch.object(ops, "cmd_status", return_value={}):
+             patch.object(ops.rebind, "_partition_inventory", return_value=[]), patch.object(ops, "cmd_status", return_value={}):
             ops.cmd_init(pool="trtest_init59", mountpoint=os.path.join(tmp, "mnt"),
                          devices=[d[0] for d in devices], redundancy="sdr", min_zone_bytes=64 * MIB,
-                         state_dir=tmp, loop_only=True, force_wipe=True)
+                         state_dir=tmp, loop_only=True, force_wipe=False)
             saved = json.loads(Path(ops.state_file_path(tmp, "trtest_init59")).read_text())
         mkfs = next(c.args[0] for c in cmd.call_args_list if c.args[0][0] == "mkfs.btrfs")
         fsid.assert_called_once_with("trtest_init59", mkfs[mkfs.index("dup") + 1:], None)

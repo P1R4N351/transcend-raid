@@ -1,4 +1,5 @@
 """Replacement of a lost member when a registered reclaim fallback cannot evacuate."""
+import re
 from contextlib import ExitStack
 from copy import deepcopy
 from unittest.mock import Mock, patch
@@ -82,8 +83,34 @@ class FullPoolReplacementTests(ReleasedPartitionFixture):
             self._restore()
         self.clean.assert_not_called()
 
+    def test_a_drive_that_other_zones_still_list_is_known_by_the_receipt(self):
+        """It was lost, but the pool's file does not say so as long as a zone lists it."""
+        self.state["drives"][2]["status"] = "online"
+        recovered = self._restore()
+        self.assertEqual(({m["drive_id"] for m in recovered["zones"][1]["members"]}, recovered["drives"][2]["status"]), ({"d2", "d3"}, "failed"))
+        del self.state["pending_reclaim"]["displaced"]
+        with self.assertRaisesRegex(ops.TranscendSysError, "exactly one displaced"):
+            self._restore()
+
+    def test_other_commands_name_the_way_out_when_the_repair_cannot_end(self):
+        receipt, wait = self.state["pending_reclaim"], "a repair of zone 1 is unfinished: run reprotect first"
+        way = wait + ". If that ends with an error, put a new disk in the place of d2: run `replace --old d2 --new <disk>`"
+        fallback = receipt["fallback"]
+        self.assertEqual(reclaim.refusal(self.state), way)
+        for changed, expected in ((None, way), (dict(fallback, phase="clear"), wait), (dict(fallback, recovery_uuid="new"), wait)):
+            receipt["fallback"] = changed
+            self.assertEqual(reclaim.refusal(self.state), expected)
+            with self.subTest(changed=changed), patch.object(ops, "load_state", return_value=self.state), self.assertRaisesRegex(ops.TranscendSysError, f"^{re.escape(expected)}$"):
+                ops._load_operational_state("/s", "trtest44", True)
+        with self.assertRaisesRegex(ops.TranscendSysError, f"^{wait}$"):
+            self._restore()
+        receipt["fallback"] = fallback
+        self.assertEqual(reclaim.refusal(dict(self.state, pending_remove={"zone_idx": 1})), wait, "no replace can begin")
+        receipt["displaced"] = None
+        self.assertEqual(reclaim.refusal(self.state), wait)
+
     def test_wrong_target_and_reappeared_live_original_are_refused(self):
-        with self.assertRaisesRegex(ops.TranscendSysError, "original displaced"):
+        with self.assertRaisesRegex(ops.TranscendSysError, "^replace d2 first: an unfinished repair was filling its place$"):
             self._restore("d1")
         self.active.add("/dev/loop2p1")
         with self.assertRaisesRegex(ops.TranscendSysError, "active MD members"):

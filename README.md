@@ -3,7 +3,7 @@
 Mixed-size drive pooling on Linux md RAID and Btrfs, packaged for
 [TranscendNAS](https://github.com/P1R4N351/TranscendNAS).
 
-**0.2.0 beta 3 is a pre-release for testing.** Keep a copy of the data
+**0.2.0 beta 4 is a pre-release for testing.** Keep a copy of the data
 elsewhere, and read [Known limitations](#known-limitations) first.
 
 TranscendRAID cuts the drives into zones, builds one Linux md array per zone
@@ -34,7 +34,7 @@ download it from the
 install it as root:
 
 ```sh
-apt install ./transcend-raid_0.2.0-beta.3_all.deb
+apt install ./transcend-raid_0.2.0-beta.4_all.deb
 ```
 
 A pool created by 0.1 or by an earlier 0.2.0 beta can be used as it is. Do not
@@ -59,6 +59,8 @@ transcendraid assemble --pool tank --mountpoint /mnt/tank
 transcendraid destroy --pool tank --yes
 ```
 
+- The name of a new pool has 2 to 24 characters: small letters, digits, `-` and
+  `_`. It begins with a letter.
 - `reprotect` rebuilds the degraded zones on the drives that are left, if they
   have room. `monitor` runs it by itself when a drive fails.
 - `relayout` splits a zone in which a drive of an unusual size ends, so that
@@ -103,6 +105,17 @@ each step before they take it. After a crash, a kill or a power failure:
    `replace` can also be finished on another disk. `remove` needs idle arrays:
    after a power failure it refuses until md has finished its resync.
 
+If another drive of the pool fails before an `add` or a `replace` has finished,
+run the command again all the same. If the new disk fails, run it again with
+another one. If that one is too small for what was planned, the error says how
+large it has to be. Leave a drive that is being replaced attached until the
+command has ended, because Linux uses it until the new disk is filled.
+
+Do not plug or unplug disks while a command changes the pool. Linux can give
+another disk the device name of a drive that has gone. The command then stops
+and leaves that disk alone. Run it again. `destroy` goes on without such a
+drive and lists it as not attached.
+
 While an operation waits, the other commands that change the pool refuse.
 `monitor` continues a `reprotect` by itself; for the others it exits 1.
 Until an interrupted `set-redundancy` has converted its last zone, the pool
@@ -118,6 +131,77 @@ a disk can take that long to spin up (`TRANSCENDRAID_DISK_WAIT_SEC` sets
 another limit). Then it starts the pool without the missing one, and the next
 `monitor` run rebuilds the zones on the drives that are left, if they have
 room. An SDR pool can do without one drive, a DDR pool without two.
+
+## A drive that comes back
+
+A drive that was away while the pool was used lacks what was written meanwhile.
+The pool goes on without it, and everything has to be written to the drive
+again. `status` names the command under the drive:
+
+```sh
+transcendraid replace --pool tank --old d1 --new /dev/sdX --force-wipe
+```
+
+The same command is right for a drive that came back wiped, and for one that
+Linux has put out of its arrays because of a loose cable. It refuses while a
+second drive is out and the pool may still need this one. It also refuses while
+some of the pool's arrays still use the drive. The health check then repairs the
+other arrays by itself.
+
+If the pool repaired itself while the drive was away, the drive is no longer a
+member. Give it to the pool like a new one:
+
+```sh
+transcendraid add --pool tank --device /dev/sdX --force-wipe
+```
+
+Both commands wipe the disk. Before you use them, make sure that the pool runs
+with its newest state. `assemble` asks when it would not, with one exception in
+[Known limitations](#known-limitations).
+
+## A disk that was in a pool before
+
+When a disk with old partitions of a pool is attached, Linux puts them into md
+arrays again. With `--force-wipe`, `init`, `add` and `replace` stop such arrays
+first. An array that runs is stopped only if the saved pools show that all its
+members have left them. If an array has to stay, the command names it and
+changes nothing. A disk that a saved pool on this machine still uses is refused,
+also while that pool is stopped.
+
+`assemble` also starts a pool while a disk of an earlier pool with the same
+name is attached. It does not take that disk for one of the pool's drives. For
+the details, and what to do about old arrays that run, see
+[docs/OPERATIONS.md](docs/OPERATIONS.md#disks-that-were-in-a-pool-before).
+
+## A copy of a drive
+
+Copy a drive only while the pool is stopped, and then use either the drive or
+the copy. After the pool was used with one of them, the other lacks what was
+written since, but md often takes it for current. The same goes for a virtual
+disk that was put back to a snapshot. `assemble` compares the times of md's last
+writes and does not start the pool with such a disk. It names the disk: detach
+it and run `assemble` again. `assemble` also refuses if disks of the pool were
+in use without each other and md would go on with the older state. Until the
+pool is started its arrays stay stopped, and `monitor` raises an alarm. See
+[docs/OPERATIONS.md](docs/OPERATIONS.md#copies-that-are-out-of-date).
+
+## When too many drives drop out
+
+If more drives fail than the pool can do without, for example because they share
+a cable, `status` says CRITICAL and the pool takes no more data. The drives
+together usually still have all the data, so do not wipe or replace any of them.
+Attach them all and restart the computer. `assemble`, which also runs at boot,
+starts the pool from the drives that were in use last. If a missing drive can
+have newer data, it does not start the pool and names the drive. Do not use
+`mdadm --assemble --force`: it also takes drives that are out of date.
+
+If the missing drive cannot be attached any more, `assemble --without-missing`
+starts the pool without it. This option counts only for what the last message
+has named, so run `assemble` without it first and read what would be lost. The
+same goes for a pool of which only drives are attached that had dropped out
+earlier, and for one whose drives were used without each other, when each of
+them could start it: `assemble` asks which state you want. See
+[docs/OPERATIONS.md](docs/OPERATIONS.md#when-too-many-drives-drop-out).
 
 ## After a power failure
 
@@ -146,7 +230,12 @@ find /mnt/tank -type f ! -exec sh -c 'cat "$1" > /dev/null 2>&1' _ {} \; -print
 The tool refuses zvols (`/dev/zd*`), md arrays (`/dev/md*`), device-mapper
 nodes (`/dev/dm-*`), mounted devices, devices that carry a filesystem or RAID
 signature unless `--force-wipe` is given, and devices another process holds
-open exclusively. `--loop-only` restricts every operation to loop devices
+open exclusively. It reads the signatures from the disk itself. A disk whose
+partitions Linux does not show is refused as well, and so is one with data that
+has no signature, such as an encrypted disk. For that it looks at the first and
+the last MiB of the disk and of each partition. Data that lies only between them
+is not noticed, so check the model and the serial number before you pass a disk.
+`--loop-only` restricts every operation to loop devices
 backed by files under `/var/tmp/transcend-` or `/tmp/transcend-`, for pools
 whose names start with `trtest`.
 
@@ -235,9 +324,43 @@ failed and that lacks a drive. `transcendraid assemble` can do that.
 - Btrfs keeps its metadata twice, but both copies can lie in the same zone. A
   power failure that damages both copies of one block keeps the pool from
   mounting. The tests never produced this; nothing rules it out.
-- If a drive that had left the pool is attached again at a restart while an
-  `add`, a `replace` or a `relayout` is unfinished, `status` can count zones as
-  missing. Detach that drive, restart, and run the unfinished command again.
+- The health check notes a drive that drops out, at most five minutes later. If
+  the computer stops before that, and only drives are attached at the next start
+  that had dropped out, the pool starts with the state of that time, without a
+  question. For a pool of two drives, one such drive is enough. If it has
+  happened, shut the computer down, detach that drive, attach the other one, and
+  start again.
+- `assemble` can miss a copy that is less than five minutes out of date, above
+  all if the pool has a single zone. The recovery procedure above does not look
+  for copies at all. Do not attach an old copy in place of its drive.
+- A power failure can, very rarely, make a drive look out of date that is not.
+  `assemble` then refuses the pool. For the way out, see
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#copies-that-are-out-of-date).
+- An `add` or a `replace` cannot be cancelled, and until it has ended the pool
+  takes no other change. If one drive has dropped out of a zone meanwhile and
+  another one takes no write, the command cannot end. The pool can still be
+  read then, so the files can be copied away.
+- When too many drives have dropped out, `assemble` can refuse to start the pool
+  although all of them are attached again and nothing is missing. That happens
+  if they dropped out in the very moment in which Linux began or ended to widen
+  a part of the pool. `assemble` then says that what is attached does not have
+  all the data, and writes nothing. Leave all drives as they are: this version
+  cannot start such a pool.
+- With double redundancy, a part of the pool can run on a single copy for a
+  while. That happens when a disk that failed during an earlier `add` or
+  `replace` is attached again at a restart, and only two drives of the pool are
+  there. No file is lost. `status` shows the pool as DEGRADED, and the health
+  check reports an error each time. Detach the failed disk. Then use `replace`
+  for the missing drive, with its own disk or a new one. The next health check
+  repairs that part.
+- After a power failure Linux can start one half of a mirror by itself, for
+  example when drives are switched on later. If the computer is restarted then
+  before `assemble` has put both halves together, Linux may not compare the
+  places that were being written. That can only be seen in files without
+  checksums.
+- Every command looks at a disk once more before it writes to it. If the disk is
+  exchanged for another one in the instant after that, the command does not
+  notice.
 - There is no command to export a pool.
 - Pool state lives on the boot device. A reinstall that does not carry
   `/data/subsystems/transcendraid` forward loses TranscendRAID's records; the
@@ -252,11 +375,13 @@ failed and that lacks a drive. `transcendraid assemble` can do that.
 cd transcend_raid && python3 -B -m pytest -q -p no:cacheprovider .
 ```
 
-The package build runs the same suite unless `DEB_BUILD_OPTIONS=nocheck`.
+Some tests start `mdadm` and `btrfs`, so both must be installed. The package
+build runs the same suite unless `DEB_BUILD_OPTIONS=nocheck`.
 `mutate_transcendraid.py` removes one guard or step after another and checks
-that the suite notices each time; it edits the source tree in place and
-restores it. `e2e_loopback_transcendraid.py` and `e2e_removal_monitor.py` run
-the commands on loop devices; run them as root in a virtual machine.
+that the suite notices each time; it leaves out the tests that only read the
+source text. It edits the source tree in place and restores it.
+`e2e_loopback_transcendraid.py` and `e2e_removal_monitor.py` run the commands on
+loop devices; run them as root in a virtual machine.
 
 ## Support
 

@@ -34,10 +34,11 @@ class DetachedRecoveryFaultTests(TestCase):
         f.replace(successor, "_layouts", return_value={"committed": f.target})
         f.replace(successor.retired, "_mounted_members", side_effect=lambda *a: self.mounted.copy())
         f.replace(removal, "_membership", return_value=False)
-        f.replace(removal, "partlabel_path", side_effect=lambda label: "/dev/" + label.split("_")[1])
+        f.replace(removal, "partlabel_path", side_effect=lambda label, _own=None: "/dev/" + label.split("_")[1])
         f.replace(removal.os.path, "exists", side_effect=lambda path: path in f.paths)
         f.replace(removal, "_partition_id", side_effect=lambda pool, member: "guid-" + member["drive_id"])
         f.replace(removal, "_member_md", side_effect=lambda path: self.signed[path])
+        f.replace(removal, "_partition_inventory", side_effect=lambda: [{"path": "/dev/" + d, "partuuid": "guid-" + d} for d in f.ids])
         f.replace(successor.alias, "_require_blank_inventory")
         f.replace(successor.quarantine, "_holders", side_effect=lambda p: {"md122"} if p in self.held else set())
         f.replace(successor.alias, "_rebuild_name_holder", side_effect=lambda p: (f.real, None) if self.held else (None, None))
@@ -113,7 +114,7 @@ class DetachedRecoveryFaultTests(TestCase):
         duplicate = "/dev/copy"
         f = self.f
         self.signed[duplicate] = "committed"
-        f.replace(removal, "partlabel_path", side_effect=lambda label:
+        f.replace(removal, "partlabel_path", side_effect=lambda label, _own=None:
                   duplicate if "_d2_" in label else "/dev/" + label.split("_")[1])
         f.replace(removal.os.path, "exists", side_effect=lambda path: path in self.signed)
         with self.assertRaisesRegex(TranscendSysError, "enrolled block device"):

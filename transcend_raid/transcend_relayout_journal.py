@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from transcend_sys import LOCK_NOTES
+
 KEY = "pending_relayout"
 # Saved in this order. The pieces are built after "partitioned", each with sub-steps of its own.
 PHASES = ("planned", "evacuated", "cleared", "partitioned")
@@ -48,18 +50,20 @@ def unbuilt(journal: dict[str, Any]) -> list[dict[str, Any]]:
     return [piece for piece in journal["pieces"] if piece["zone_idx"] not in journal["done"]]
 
 
-def advice(state: dict[str, Any]) -> str | None:
-    """The status line for a pending split."""
+def advice(state: dict[str, Any], running: bool | None = False) -> str | None:
+    """The status line for a pending split. `running` says whether a command holds the pool's lock, None if that cannot be
+    told."""
     journal = state.get(KEY)
     if not journal:
         return None
-    return (f"The {describe(journal)} stopped in phase {journal['phase']}, with {len(journal['done'])} of "
-            f"{len(journal['pieces'])} pieces finished. Run `{command(state)}` to finish it.")
+    verb, way_on = ("stopped", f"Run `{command(state)}` to finish it.") if running is False else ("is", LOCK_NOTES[running])
+    return (f"The {describe(journal)} {verb} in phase {journal['phase']}, with {len(journal['done'])} of "
+            f"{len(journal['pieces'])} pieces finished. {way_on}")
 
 
-def report(state: dict[str, Any]) -> dict[str, Any]:
-    """The status fields for a pending split."""
-    return {KEY: state.get(KEY), "relayout_status": advice(state)}
+def report(state: dict[str, Any], running: bool | None = False) -> dict[str, Any]:
+    """The status fields for a pending split. relayout_in_progress is None when there is none."""
+    return {KEY: state.get(KEY), "relayout_status": advice(state, running), "relayout_in_progress": running if state.get(KEY) else None}
 
 
 def planned_deletions(state: dict[str, Any]) -> set[tuple[str, int]]:

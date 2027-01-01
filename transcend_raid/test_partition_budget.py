@@ -278,10 +278,11 @@ class AddSlotTests(unittest.TestCase):
         slices = [(4 * MIB + n * MIB, MIB) for n in range(tm.MAX_PARTITIONS + 1)]
         with mock.patch.object(tsys, "run_cmd") as run:
             with self.assertRaisesRegex(tsys.TranscendSysError, "would need 129 partitions"):
-                tsys.write_gpt_partitions("/dev/x0", slices, label_prefix="trtest_d0")
+                tsys.write_gpt_partitions("/dev/x0", slices, label_prefix="trtest_d0", seen=(200 * MIB, "SN"))
         run.assert_not_called()
-        with mock.patch.object(tsys, "run_cmd") as run, mock.patch.object(tsys.os.path, "exists", return_value=True):
-            paths = tsys.write_gpt_partitions("/dev/x0", slices[:-1], label_prefix="trtest_d0")
+        with mock.patch.object(tsys, "run_cmd") as run, mock.patch.object(tsys.os.path, "exists", return_value=True), \
+                mock.patch.object(tsys, "_probe_lsblk", return_value={"size": 200 * MIB, "serial": "SN"}):
+            paths = tsys.write_gpt_partitions("/dev/x0", slices[:-1], label_prefix="trtest_d0", seen=(200 * MIB, "SN"))
         self.assertEqual(len(paths), tm.MAX_PARTITIONS)
         run.assert_called()
 

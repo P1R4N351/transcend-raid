@@ -46,7 +46,7 @@ class PendingStepTests(unittest.TestCase):
     def test_a_resumed_widening_leaves_a_zone_alone_whose_name_is_reserved(self):
         # add and replace check every zone's name before they begin. An old drive can be plugged in before the retry.
         zone = {"zone_idx": 4, "md_path": "/dev/md/trtest_z4", "members": []}
-        widen = lambda uncertain: ops._widen_recreate({}, zone, zone, "/mnt", {"phase": "decided", "path": "recreate"}, lambda: None, uncertain)
+        widen = lambda uncertain: ops._widen_recreate({}, zone, zone, "/mnt", {"phase": "decided", "path": "recreate"}, lambda: None, uncertain, "sdr")
         with patch.object(ops.rebuild_alias, "_mapped_name_holder", return_value=("/dev/md126", None)) as holder, \
                 patch.object(ops, "_widen_evacuate", return_value=False) as evacuate:
             for uncertain in (False, True):

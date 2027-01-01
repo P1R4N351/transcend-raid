@@ -8,22 +8,33 @@ import transcend_recovery_identity as recovery
 
 from transcend_assemble import _mounted_fsid, _shared_fsid, assemble_owned_zone
 from transcend_math import compute_zone_usable, select_zone_geometry
+from transcend_rebind import _partition_inventory, left_slices
 from transcend_remove import array_uuid, verify_remove_zone
-from transcend_sys import MD_SYSFS, SETTLE_UDEV, md_dev_path, operation_timeout_seconds
-from transcend_sys import (TranscendSysError, btrfs_device_list, create_md_zone, partlabel_path,
-                           read_md_state, run_cmd, stop_md_zone, wait_md_idle, evacuate_btrfs_device)
+from transcend_sys import MD_SYSFS, NAMES_ADVICE, OTHER_NAMES, SETTLE_UDEV, md_dev_path, operation_timeout_seconds
+from transcend_sys import (TranscendSysError, btrfs_device_list, create_md_zone, own_label, partlabel_path,
+                           read_md_state, run_cmd, stop_md_zone, stop_unfinished_arrays, stop_unused_arrays, takes_no_write, wait_md_idle, wake_array, evacuate_btrfs_device)
 
 
 
 def _partition_id(pool, member):
     label = f"{pool}_{member['drive_id']}_p{member['part_num']}"
     path = member["part_path"]
-    if partlabel_path(label) != os.path.realpath(path):
-        raise TranscendSysError(f"cannot identify removal partition {label} at {path}")
-    identifier = run_cmd(["lsblk", "--nodeps", "--raw", "--noheadings", "--output", "PARTUUID", path]).stdout.strip()
+    identifier = run_cmd(["lsblk", "--nodeps", "--raw", "--noheadings", "--output", "PARTUUID", path], check=False).stdout.strip()
     if not identifier or len(identifier.split()) != 1:
         raise TranscendSysError(f"ambiguous or absent PARTUUID at {path}")
+    if partlabel_path(label, {identifier.lower()}) != os.path.realpath(path):
+        raise TranscendSysError(f"cannot identify removal partition {label} at {path}")
     return identifier
+
+
+def _last_look(pending, members):
+    """mdadm --create writes to every slice that it is given, whatever is on it. The slices are looked at and cleared one after another, so by then the look at the
+    first one is dozens of program calls old, and another disk can have got its name. So one listing shows them all again, right before."""
+    now = {row["path"]: row.get("partuuid") for row in _partition_inventory()}
+    for member in members:
+        path, saved = os.path.realpath(member["part_path"]), (pending.get("parts") or {}).get(member["drive_id"])
+        if saved and now.get(path) != saved:
+            raise TranscendSysError(f"{path} is another partition now than when the command began: {OTHER_NAMES}")
 
 
 def _member_md(path):
@@ -49,10 +60,10 @@ def _membership(state, zone, pending):
         raise TranscendSysError("unexpected saved zones during removal")
     for idx, devid in pending["remaining"].items():
         if all_devices.get(devid) != others.get(idx):
-            raise TranscendSysError(f"remaining Btrfs device {devid} changed at zone {idx}")
+            raise TranscendSysError(f"remaining Btrfs device {devid} changed at zone {idx}. {NAMES_ADVICE}")
     additional = [path for devid, path in all_devices.items() if devid not in pending["remaining"].values()]
     if additional and additional != [os.path.realpath(zone["md_path"])]:
-        raise TranscendSysError(f"unidentified Btrfs device during removal: {additional}")
+        raise TranscendSysError(f"unidentified Btrfs device during removal: {additional}. {NAMES_ADVICE}")
     return bool(additional)
 
 
@@ -105,10 +116,33 @@ def _checked_members(state, zone, pending):
     result = {}
     for member in zone["members"]:
         did = member["drive_id"]
+        if member["part_path"].endswith("#detached-" + did):
+            raise TranscendSysError(f"{did} is not attached, so the removal cannot go on. Attach it and run remove again, or run reprotect: it gives the removal up and "
+                                    f"builds zone {zone['zone_idx']} from the drives that are attached")
         if _partition_id(state["pool"], member) != pending["parts"][did]:
             raise TranscendSysError(f"partition identity changed for {did}; refusing writes")
         result[did] = _member_md(member["part_path"])
     return result
+
+
+def lacks_a_disk(md_path):
+    """The error for the array of a zone that holds no data, when md has put a disk out of it. A disk that comes back does not get into it again."""
+    return TranscendSysError(f"{md_path} lacks one of its disks. That disk may have failed: see the kernel log. Run reprotect: "
+                             "it builds the zone again from the drives that still work, and gives the removal up")
+
+
+def _require_own_name(zone):
+    """An array of another pool can have the zone's name, on disks that were attached later. The zone's new array cannot get it then."""
+    from transcend_rebuild_alias import strange_array  # it imports this module
+    if strange := strange_array(zone):
+        raise TranscendSysError(strange)
+
+
+def _clear_slice(path):
+    try:
+        run_cmd(["mdadm", "--zero-superblock", path])
+    except TranscendSysError as error:
+        raise takes_no_write(error, "run reprotect: it builds the zone from the drives that are attached, and gives the removal up") from error
 
 
 def _clear_old_zone(state, zone, pending, active_members):
@@ -118,22 +152,24 @@ def _clear_old_zone(state, zone, pending, active_members):
     transcend_partial_clear.release(state, zone, pending, active_members)
     live = read_md_state(zone["md_path"])
     if live["present"]:
-        expected = {os.path.realpath(m["part_path"]) for m in zone["members"]}
-        if (array_uuid("--detail", live["real_dev"]) != pending["uuid"] or
-                active_members(live["real_dev"], strict=True) != expected):
+        expected, active = {os.path.realpath(m["part_path"]) for m in zone["members"]}, active_members(live["real_dev"], strict=True)
+        if array_uuid("--detail", live["real_dev"]) != pending["uuid"] or active - expected:
             raise TranscendSysError("original md identity changed before stop")
+        if active != expected:
+            raise lacks_a_disk(zone["md_path"])
         stop_md_zone(zone["md_path"])
         if read_md_state(zone["md_path"])["present"]:
             raise TranscendSysError("original md array is still active")
     signatures = _checked_members(state, zone, pending)
     if any(value not in (None, pending["uuid"]) for value in signatures.values()):
         raise TranscendSysError("unexpected md UUID during removal")
+    stop_unused_arrays([member["part_path"] for member in zone["members"]])  # after a restart it can run, or wait, without the zone's name
     for member in zone["members"]:
         did = member["drive_id"]
         if signatures[did] is not None:
             if _partition_id(state["pool"], member) != pending["parts"][did] or _member_md(member["part_path"]) != pending["uuid"]:
                 raise TranscendSysError(f"original md partition changed at {member['part_path']}")
-            run_cmd(["mdadm", "--zero-superblock", member["part_path"]])
+            _clear_slice(member["part_path"])
     if any(_checked_members(state, zone, pending).values()):
         raise TranscendSysError("old md signatures remain after clear")
 
@@ -152,6 +188,7 @@ def _restart_partial(state, old, target, pending, active_members, signatures, li
         live = read_md_state(target["md_path"])
         if live["present"]:
             raise TranscendSysError("partial replacement is still active")
+    stop_unused_arrays(paths)  # when the machine starts, udev makes an inactive array of what is there. One in use stays, and then mdadm clears nothing
     for m in target["members"]:
         did = m["drive_id"]
         if signatures[did] == expected:
@@ -159,7 +196,7 @@ def _restart_partial(state, old, target, pending, active_members, signatures, li
                 raise TranscendSysError("partial replacement partition identity or membership changed")
             if _member_md(m["part_path"]) != expected:
                 raise TranscendSysError("partial replacement md UUID changed")
-            run_cmd(["mdadm", "--zero-superblock", m["part_path"]])
+            _clear_slice(m["part_path"])
     signatures = _checked_members(state, old, pending)
     if any(signatures.values()):
         raise TranscendSysError("partial replacement metadata remains")
@@ -167,14 +204,33 @@ def _restart_partial(state, old, target, pending, active_members, signatures, li
 
 
 def _prepare_blank_rebuild(state, old, pending, signatures=None, registered=False):
-    """A parked inactive MD may have a name reservation before a live array exists."""
+    """A parked inactive MD may have a name reservation before a live array exists: one of a slice with a record, or of any other that no zone lists."""
     if registered or (signatures and any(signatures.values())):
         return
-    from transcend_rebuild_alias import release_parked_rebuild_name
+    from transcend_rebuild_alias import free_names, release_parked_rebuild_name
     try:
         release_parked_rebuild_name(state, old, pending)
+        free_names(state, [old["md_path"]])
     except OSError as error:
         raise TranscendSysError(f"cannot verify the reserved rebuild name: {error}") from error
+
+
+def _verify_build(target, active_members):
+    """The array that md has built for this zone, before Btrfs gets it. A disk that md put out of it meanwhile is not in it when the command is run again either."""
+    live = read_md_state(target["md_path"])
+    if (live["level"], live["raid_disks"], live["sync_action"]) != (target["raid_level"], target["raid_devices"], "idle"):
+        raise TranscendSysError("replacement array geometry does not match the journal")
+    if live["degraded"] or active_members(live["real_dev"], strict=True) != {m["part_path"] for m in target["members"]}:
+        raise lacks_a_disk(target["md_path"])
+
+
+def _started_again(state, target, paths, pending, registered):
+    """Start the array that was made before. It cannot run when another drive failed while md filled its last member: then two are missing. It holds nothing until
+    the phase "add", so before that such an array is made anew."""
+    stop_unused_arrays(paths)  # udev has started it under another name, or could not start it. One in use stays, and then mdadm says so
+    run_cmd(["mdadm", "--assemble", "--run", f"--uuid={pending['new_uuid']}", target["md_path"], *paths], check=registered or pending["phase"] != "rebuild")
+    run_cmd(SETTLE_UDEV)
+    return read_md_state(target["md_path"])
 
 
 def _rebuild(state, old, target, pending, active_members, save):
@@ -186,27 +242,23 @@ def _rebuild(state, old, target, pending, active_members, save):
     registered = _membership(state, old, pending)
     _prepare_blank_rebuild(state, old, pending, signatures, registered)
     live = read_md_state(target["md_path"])
-    if None in signatures.values() and expected in signatures.values():
+    if not live["present"] and None not in signatures.values():
+        live = _started_again(state, target, paths, pending, registered)
+    if expected in signatures.values() and (None in signatures.values() or not live["present"]):
         signatures, live = _restart_partial(state, old, target, pending, active_members, signatures, live, registered)
         _prepare_blank_rebuild(state, old, pending, signatures, registered)
     if not live["present"]:
-        if all(v == expected for v in signatures.values()):
-            run_cmd(["mdadm", "--assemble", "--run", f"--uuid={expected}", target["md_path"], *paths])
-            run_cmd(SETTLE_UDEV)
-        elif not any(signatures.values()) and not registered:
-            create_md_zone(target["md_path"], target["raid_level"], paths, md_uuid=expected,
-                           use_bitmap=(target["span_bytes"] >= 32 * 1024 * 1024), members_cleared=True)
-        else:
+        if any(signatures.values()) or registered:
             raise TranscendSysError("incomplete replacement md identity; preserve components")
+        _last_look(pending, target["members"])
+        create_md_zone(target["md_path"], target["raid_level"], paths, md_uuid=expected,
+                       use_bitmap=(target["span_bytes"] >= 32 * 1024 * 1024), members_cleared=True)
     live = read_md_state(target["md_path"])
     if not live["present"] or array_uuid("--detail", live["real_dev"]) != expected:
         raise TranscendSysError("replacement md identity not verified")
     real = live["real_dev"]
     wait_md_idle(real)
-    live = read_md_state(target["md_path"])
-    if (live["level"] != target["raid_level"] or live["raid_disks"] != target["raid_devices"] or
-            live["degraded"] or live["sync_action"] != "idle" or active_members(real, strict=True) != set(paths)):
-        raise TranscendSysError("replacement array geometry or membership does not match the journal")
+    _verify_build(target, active_members)
     if pending["phase"] != "add":
         pending["phase"] = "add"
         save()
@@ -218,16 +270,28 @@ def _rebuild(state, old, target, pending, active_members, save):
     target["real_dev"] = real
 
 
+def _empty(state, zone):
+    """Move the zone's data to the other zones. Too full a pool loses nothing by it, but it takes no other change until the removal has ended, so the user is told the way on."""
+    try:
+        evacuate_btrfs_device(os.path.realpath(zone["md_path"]), state["mountpoint"])
+    except TranscendSysError as error:
+        if not str(error).rstrip().casefold().endswith(": no space left on device"):
+            raise
+        raise TranscendSysError(f"{error}; the pool is too full to empty zone {zone['zone_idx']}. Delete files or move them away, then run remove again. Until it has ended, "
+                                "the pool takes no other change") from error
+
+
 def process_zone(state, zone, active_members, save):
     """Repeatable phases reconcile command effects even when the next state write was lost."""
     pending = state["pending_remove"]
     if pending.get("recovery_uuid") or pending.get("recovery_member_ids"):
         raise TranscendSysError("drive failure recovery is journaled; run reprotect to resume it")
+    _require_own_name(zone)
     if pending["phase"] == "evacuate":
         if _membership(state, zone, pending):
             if verify_remove_zone(zone, state["mountpoint"], active_members) != pending["uuid"]:
                 raise TranscendSysError("original md UUID changed before evacuation")
-            evacuate_btrfs_device(os.path.realpath(zone["md_path"]), state["mountpoint"])
+            _empty(state, zone)
         if _membership(state, zone, pending):
             raise TranscendSysError("Btrfs still registers the old zone after evacuation")
         pending["phase"] = "clear"
@@ -316,6 +380,10 @@ class PlannedRemovalSync(TranscendSysError):
     """The journaled new array has all its intended slots and is still building."""
 
 
+class NotRebuilt(TranscendSysError):
+    """The zone of an interrupted removal could not be brought back into the filesystem. It holds no data unless it is there already."""
+
+
 def _assigned_build_slots(real_dev, paths, width):
     root = MD_SYSFS / os.path.basename(real_dev) / "md"
     slots = set()
@@ -377,6 +445,9 @@ def _pool_degraded_during_remove(state, drive_present_fn, active_members):
             if isinstance(holder, transcend_partial_clear.KickedMemberFault):
                 return holder
             live = read_md_state(zone["md_path"])
+            if live["present"] and live["degraded"] > 0 and array_uuid("--detail", live["real_dev"]) == pending.get("new_uuid"):
+                wake_array(live["real_dev"])  # after a restart md holds the build of the new array back, and that looked like a drive that has failed
+                live = read_md_state(zone["md_path"])
             if live["present"] and live["degraded"] > 0:
                 if not _is_planned_sync(state, zone, live, active_members):
                     return True
@@ -424,7 +495,7 @@ def _surviving_zone_members(state, zone, drive_present_fn, active_members):
             continue  # md failed this slice, or it is quarantined
         if not drv or drv.get("status") in ("removed", "replaced", "failed") or not drive_present_fn(drv["path"]):
             continue
-        by_lbl = partlabel_path(f"{state['pool']}_{did}_p{member['part_num']}")
+        by_lbl = partlabel_path(*own_label(state, did, member["part_num"]))
         if not by_lbl or not os.path.exists(by_lbl):
             continue
         dzs = [
@@ -484,7 +555,7 @@ def _evacuated_components(state, zone, pending, allowed_uuids, drive_present_fn)
     to_clear = []
     for member in zone["members"]:
         did = member["drive_id"]
-        by_lbl = partlabel_path(f"{state['pool']}_{did}_p{member['part_num']}")
+        by_lbl = partlabel_path(*own_label(state, did, member["part_num"]))
         if not by_lbl or not os.path.exists(by_lbl):
             if did in drive_by_id and drive_present_fn(drive_by_id[did]["path"]):
                 raise TranscendSysError(f"present drive {did} lost GPT label during degraded checkpoint recovery")
@@ -503,6 +574,9 @@ def _evacuated_components(state, zone, pending, allowed_uuids, drive_present_fn)
 def _clear_evacuated_members(state, zone, pending, allowed_uuids, drive_present_fn):
     parts_map = pending.get("parts") or {}
     to_clear = _evacuated_components(state, zone, pending, allowed_uuids, drive_present_fn)
+    own = {os.path.realpath(member["part_path"]) for _, member, _ in to_clear}
+    # When the power fails between two of these clears, udev makes an array of what is left at the start. It waits, and mdadm clears no slice that an array holds.
+    stop_unfinished_arrays(sorted(own), lambda part: part in own or part in left_slices(state))
     for did, m_lbl, expected_sig in to_clear:
         if (did in parts_map and _partition_id(state["pool"], m_lbl) != parts_map[did]) or _member_md(m_lbl["part_path"]) != expected_sig:
             raise TranscendSysError(f"partition changed before superblock wipe at {m_lbl['part_path']}")
@@ -615,6 +689,7 @@ def _create_evacuated_recovery(state, zone, pending, geom, surv_members, drive_p
     md_uuid = pending["recovery_uuid"]
     md_path = zone.get("md_path") or md_dev_path(state["pool"], zone["zone_idx"])
     paths = [m["part_path"] for m in surv_members]
+    _last_look(pending, surv_members)
     real = create_md_zone(md_path, level, paths, md_uuid=md_uuid,
                           use_bitmap=(zone["span_bytes"] >= 32 * 1024 * 1024), members_cleared=True)
     updated = dict(zone, md_path=md_path, members=surv_members, raid_level=level,
@@ -787,8 +862,27 @@ def _verify_recovery_fs_idle(state, pending):
             raise TranscendSysError(f"filesystem operation in progress ({op}); retry after it finishes")
 
 
-def _commit_reconciled_zone(state, zone, updated, pending):
+def _reconcile_zone(state, zone, pending, fault, drive_present_fn, active_members, save):
+    """The zone as it is in the filesystem again, or None when the drives that are left are too few for it."""
+    import transcend_partial_clear
     import transcend_returning_alias as returning
+    returning.restore_mounted(state, zone, pending, active_members)
+    registered = _membership(state, zone, pending)
+    partial_released = isinstance(fault, transcend_partial_clear.KickedMemberFault)
+    if partial_released:
+        if registered:
+            raise TranscendSysError("partially cleared zone became registered during recovery")
+        faults.save_kicked(state, zone, fault, pending.get("uuid"), save)  # before release stops it
+        transcend_partial_clear.release(state, zone, pending, active_members, fault=fault)
+    if registered:
+        return _reconcile_registered_zone(state, zone, pending, drive_present_fn, active_members)
+    return _reconcile_evacuated_zone(state, zone, pending, drive_present_fn, active_members, save, partial_released)
+
+
+def _commit_reconciled_zone(state, zone, updated, pending):
+    import transcend_recovery_names as recovery_names
+    import transcend_returning_alias as returning
+    recovery_names.follow_repair(state, zone, updated)
     returning.remember(state, zone, updated, pending)
     state["zones"] = [z for z in state["zones"] if z["zone_idx"] != zone["zone_idx"]]
     if updated is not None:
@@ -802,10 +896,12 @@ def reconcile_degraded_pending_remove(state, drive_present_fn, active_members, s
     pending = state.get("pending_remove")
     if not pending:
         return
-    import transcend_partial_clear
     committed = bool(pending.get("recovery_uuid") or pending.get("recovery_member_ids"))
     if committed and pending.get("zone_idx") is None:
         raise TranscendSysError("recovery checkpoint does not identify a zone")
+    for zone in state["zones"]:
+        if zone["zone_idx"] == pending.get("zone_idx"):
+            _require_own_name(zone)
     fault = committed or _pool_degraded_during_remove(state, drive_present_fn, active_members)
     if not fault:
         raise TranscendSysError(
@@ -820,19 +916,10 @@ def reconcile_degraded_pending_remove(state, drive_present_fn, active_members, s
         if zone is None:
             raise TranscendSysError("pending removal zone is absent from saved state")
         pending = _normalize_pending_metadata(state, zone, pending, save)
-        import transcend_returning_alias as returning
-        returning.restore_mounted(state, zone, pending, active_members)
-        registered = _membership(state, zone, pending)
-        partial_released = isinstance(fault, transcend_partial_clear.KickedMemberFault)
-        if partial_released:
-            if registered:
-                raise TranscendSysError("partially cleared zone became registered during recovery")
-            faults.save_kicked(state, zone, fault, pending.get("uuid"), save)  # before release stops it
-            transcend_partial_clear.release(state, zone, pending, active_members, fault=fault)
-        if registered:
-            updated = _reconcile_registered_zone(state, zone, pending, drive_present_fn, active_members)
-        else:
-            updated = _reconcile_evacuated_zone(state, zone, pending, drive_present_fn, active_members, save, partial_released)
+        try:
+            updated = _reconcile_zone(state, zone, pending, fault, drive_present_fn, active_members, save)
+        except TranscendSysError as error:
+            raise NotRebuilt(str(error)) from error
         _commit_reconciled_zone(state, zone, updated, pending)
     faults.finalize(state)
     _sync_orphan_partitions(state, pending["drive_id"], drive_present_fn)

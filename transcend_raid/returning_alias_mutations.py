@@ -8,7 +8,7 @@ RETURNING_ALIAS_MUTATIONS = [
     ("returning_name_checks_registered_devid", "transcend_returning_alias.py",
      'or roster.get(rec["devid"]) != (device, uuid)', '', True),
     ("returning_name_rechecks_live_roster_during_release", "transcend_returning_alias.py",
-     'retired._mounted_members(state, actual) != roster or ', '', True),
+     'retired._mounted_members(state, actual, mounted) != roster or ', '', True),
     ("sibling_recovery_refuses_foreign_partition_identity", "transcend_returning_alias.py",
      'if saved and measured != saved:', 'if False:', True),
 ]

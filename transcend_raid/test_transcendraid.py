@@ -266,7 +266,9 @@ class TranscendOpsTests(unittest.TestCase):
             "members": [{"drive_id": "d0", "part_path": "/dev/loop1p1", "part_num": 1}, {"drive_id": "d1", "part_path": "/dev/loop2p1", "part_num": 1}],
         }
         cmds: list[list[str]] = []
-        with mock.patch("transcend_ops.btrfs_usage", return_value={"device_size_bytes": 128 * MIB, "used_bytes": 0}),              mock.patch("transcend_ops.btrfs_device_count", return_value=1),              mock.patch("transcend_ops.btrfs_devid", return_value=1),              mock.patch("transcend_ops.wait_md_idle"),              mock.patch("transcend_ops.block_size_bytes", return_value=1 << 30),              mock.patch("transcend_ops.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv)):
+        with mock.patch("transcend_ops.btrfs_usage", return_value={"device_size_bytes": 128 * MIB, "used_bytes": 0}),              mock.patch("transcend_ops.btrfs_device_count", return_value=1),              mock.patch("transcend_ops.btrfs_devid", return_value=1),              mock.patch("transcend_ops.wait_md_idle"),              mock.patch("transcend_ops.block_size_bytes", return_value=1 << 30),              mock.patch("transcend_ops.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv)), \
+             mock.patch("transcend_ops.require_names"), mock.patch("transcend_ops._active_md_members", return_value={"/dev/loop1p1", "/dev/loop2p1"}), \
+             mock.patch("transcend_ops.md_member_role", return_value="spare"):
             _widen_existing_zone(
                 z=z, new_drive_id="d2", new_part_path="/dev/loop3p1", new_part_num=1,
                 redundancy="sdr", mountpoint="/tmp/mnt", state_dir="/tmp", pool="trtest_w",
@@ -332,7 +334,7 @@ class TranscendOpsTests(unittest.TestCase):
         with no_cmd, mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop3", 200 * MIB, "new")), \
              mock.patch("transcend_ops_ext._setup_new_drive_for_replace", side_effect=KeyboardInterrupt) as m_reached, \
              mock.patch("transcend_ops_ext._apply_replace_zones"), self.assertRaises(KeyboardInterrupt):
-            cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers_ok)
+            cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir="/tmp", loop_only=True, force_wipe=False, helpers=helpers_ok)
         m_reached.assert_called_once()
         self.assertEqual(s1["drives"][2]["status"], "failed")
         self.assertEqual(s1["drives"][2]["path"], "/dev/loop3#detached-d4")
@@ -343,7 +345,7 @@ class TranscendOpsTests(unittest.TestCase):
         with no_cmd, mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop3", 200 * MIB, "new")), \
              mock.patch("transcend_ops_ext._setup_new_drive_for_replace") as m_setup, mock.patch("transcend_ops_ext._apply_replace_zones"):
             with self.assertRaisesRegex(TranscendSysError, "already active"):
-                cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers_blk)
+                cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir="/tmp", loop_only=True, force_wipe=False, helpers=helpers_blk)
             m_setup.assert_not_called()
 
     def test_replace_blocks_present_labeled_inactive_sibling_on_serialless_disk(self) -> None:
@@ -380,9 +382,9 @@ class TranscendOpsTests(unittest.TestCase):
                  mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop3", 200 * MIB, "loop3")), \
                  mock.patch("transcend_ops_ext._setup_new_drive_for_replace") as m_setup, mock.patch("transcend_ops_ext._apply_replace_zones"):
                 with self.assertRaisesRegex(TranscendSysError, "already active in trtest_rec"):
-                    cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir=td, loop_only=True, force_wipe=True, helpers=helpers)
-                with self.assertRaisesRegex(TranscendSysError, "live active drive d4 with itself"):
-                    cmd_replace_impl(pool="trtest_rec", old_target="d4", new_device="/dev/loop3", state_dir=td, loop_only=True, force_wipe=True, helpers=helpers)
+                    cmd_replace_impl(pool="trtest_rec", old_target="d2", new_device="/dev/loop3", state_dir=td, loop_only=True, force_wipe=False, helpers=helpers)
+                with self.assertRaisesRegex(TranscendSysError, "/dev/loop3 is the disk of d4, which no zone uses now; pass --force-wipe"):
+                    cmd_replace_impl(pool="trtest_rec", old_target="d4", new_device="/dev/loop3", state_dir=td, loop_only=True, force_wipe=False, helpers=helpers)
                 m_setup.assert_not_called()
 
     @staticmethod
@@ -417,7 +419,7 @@ class TranscendOpsTests(unittest.TestCase):
              mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop1", 200 * MIB, "s0")), \
              mock.patch("transcend_ops_ext._setup_new_drive_for_replace") as m_setup, mock.patch("transcend_ops_ext._apply_replace_zones"):
             with self.assertRaisesRegex(TranscendSysError, "live active drive"):
-                cmd_replace_impl(pool="trtest_blk", old_target="d0", new_device="/dev/loop1", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers)
+                cmd_replace_impl(pool="trtest_blk", old_target="d0", new_device="/dev/loop1", state_dir="/tmp", loop_only=True, force_wipe=False, helpers=helpers)
             m_setup.assert_not_called()
         with mock.patch("transcend_ops.run_cmd", return_value=CompletedProcess([], 1, "", "busy")):
             with self.assertRaisesRegex(TranscendSysError, "mdadm --detail failed"):
@@ -427,7 +429,7 @@ class TranscendOpsTests(unittest.TestCase):
              mock.patch("transcend_ops_ext.validate_target_device", return_value=("/dev/loop2", 200 * MIB, "s1")), \
              mock.patch("transcend_ops_ext._setup_new_drive_for_replace") as m_setup2, mock.patch("transcend_ops_ext._apply_replace_zones"):
             with self.assertRaisesRegex(TranscendSysError, "mdadm --detail failed"):
-                cmd_replace_impl(pool="trtest_blk", old_target="d0", new_device="/dev/loop2", state_dir="/tmp", loop_only=True, force_wipe=True, helpers=helpers_unk)
+                cmd_replace_impl(pool="trtest_blk", old_target="d0", new_device="/dev/loop2", state_dir="/tmp", loop_only=True, force_wipe=False, helpers=helpers_unk)
             m_setup2.assert_not_called()
 
     def test_replace_zone_slot_protects_recycled_live_partition_and_pool_regex(self) -> None:
@@ -435,16 +437,17 @@ class TranscendOpsTests(unittest.TestCase):
         import copy, re
         from subprocess import CompletedProcess
         cmds: list[list[str]] = []
-        with mock.patch("transcend_ops_ext.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv) or CompletedProcess(argv, 0, "", "")), mock.patch("transcend_ops_ext.wait_md_idle"):
+        with mock.patch("transcend_ops_ext.run_cmd", side_effect=lambda argv, **kw: cmds.append(argv) or CompletedProcess(argv, 0, "", "")), mock.patch("transcend_ops_ext.wait_md_idle"), \
+                mock.patch("transcend_ops_ext.has_failed", return_value=False), mock.patch("transcend_ops_ext.md_member_role", side_effect=[None, "in_sync"]), \
+                mock.patch("transcend_ops_ext.require_names"):
             _replace_zone_slot(
-                z=copy.deepcopy(self._blk_fixture()["zones"][0]), old_id="d4", new_id="d6",
+                state={}, z=copy.deepcopy(self._blk_fixture()["zones"][0]), old_id="d4", new_id="d6",
                 new_part="/dev/loop4p1", new_part_num=1, old_online=False,
                 active_md_members_fn=lambda md, strict=True: {"/dev/loop1p1", "/dev/loop2p1", "/dev/loop3p1"},
                 other_live_parts={"/dev/loop1p1", "/dev/loop2p1", "/dev/loop3p1"},
-                read_md_state_fn=lambda md: {"present": True, "degraded": 1, "sync_action": "idle"},
             )
-        self.assertFalse(any("--fail" in c or "--zero-superblock" in c or (c[-1] == "/dev/loop3p1" and "--remove" in c) for c in cmds))
-        self.assertIn(["mdadm", "--manage", os.path.realpath("/dev/md/trtest_blk_z0"), "--remove", "detached"], cmds)
+        self.assertEqual([c for c in cmds if "--zero-superblock" in c], [["mdadm", "--zero-superblock", "--force", "/dev/loop4p1"]], "only the new slice is cleared")
+        self.assertFalse(any("--fail" in c or (c[-1] == "/dev/loop3p1" and "--remove" in c) for c in cmds))
         pat = re.compile(rf"(?:^|\s)(?:/dev/md/|name=[^:\s]+:){re.escape('alpha')}_z\d+(?:\s|$)")
         self.assertTrue(bool(pat.search("ARRAY /dev/md/alpha_z0 metadata=1.2 name=any:alpha_z0")))
         self.assertFalse(bool(pat.search("ARRAY /dev/md/alpha2_z0 metadata=1.2 name=any:alpha2_z0")))
@@ -455,11 +458,12 @@ class TranscendOpsTests(unittest.TestCase):
         with mock.patch("transcend_sys.run_cmd", side_effect=AssertionError("unexpected real subprocess")), \
              mock.patch("transcend_ops.run_cmd", side_effect=AssertionError("unexpected real subprocess")), \
              mock.patch("transcend_ops.validate_target_device", side_effect=devs), \
+             mock.patch("transcend_rebind._partition_inventory", return_value=[]), \
              mock.patch("transcend_ops.write_gpt_partitions") as m_gpt, mock.patch("transcend_ops.create_md_zone") as m_md:
             with self.assertRaisesRegex(TranscendSysError, "mkfs.btrfs min"):
                 cmd_init(
                     pool="trtest_small", mountpoint="/tmp/m", devices=["/dev/loop10", "/dev/loop11", "/dev/loop12"],
-                    redundancy="sdr", min_zone_bytes=64 * MIB, state_dir="/tmp/tr-nonexistent-dir", loop_only=True, force_wipe=True,
+                    redundancy="sdr", min_zone_bytes=64 * MIB, state_dir="/tmp/tr-nonexistent-dir", loop_only=True, force_wipe=False,
                 )
         m_gpt.assert_not_called()
         m_md.assert_not_called()

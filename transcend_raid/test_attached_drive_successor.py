@@ -15,7 +15,7 @@ class AttachedDriveSuccessorTests(TestCase):
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(TemporaryDirectory()))
         self.zone = {"zone_idx": 2}
-        self.state = {"pool": "test", "zones": [self.zone]}
+        self.state = {"pool": "test", "drives": [], "zones": [self.zone]}
         self.live = {}
         self.labels = {}
         self.signatures = {}
@@ -45,7 +45,7 @@ class AttachedDriveSuccessorTests(TestCase):
         self.stack.enter_context(patch.object(successor, "MD_SYSFS", self.root))
         for obj, name, fn in (
             (successor.removal, "read_md_state", self.live.__getitem__),
-            (successor.removal, "partlabel_path", self.labels.get),
+            (successor.removal, "partlabel_path", lambda label, _own=None: self.labels.get(label)),
             (successor.removal, "array_uuid", lambda _, real: self.signatures.get(real)),
             (successor.removal, "_member_md", self.signatures.get),
             (successor.quarantine, "_holders", self.holders.__getitem__),

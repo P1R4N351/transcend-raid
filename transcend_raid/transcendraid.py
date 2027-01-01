@@ -27,6 +27,9 @@ from transcend_ops import (
 from transcend_late_drives import wait_seconds
 from transcend_sys import TranscendSysError, operation_timeout_seconds
 from transcend_timers import start_pool_timers, stop_pool_timers
+# Only a removal needs these two, in its middle. They are loaded now: by then the package can have been updated, and a part of another version does not fit the rest.
+import transcend_partial_clear  # noqa: F401
+import transcend_recovery_successor  # noqa: F401
 
 BYTES_PER_GIB = 1024 ** 3
 BYTES_PER_MIB = 1024 ** 2
@@ -97,24 +100,35 @@ def _print_status(data: dict[str, Any]) -> None:
         f"Free(est): {_fmt_gib(data['free_est_bytes'])} | "
         f"Unprotected Tail: {_fmt_gib(data['unprotected_tail_bytes'])}"
     )
+    if not data.get("mounted", True):
+        print(f"  Not mounted. To start the pool: assemble --pool {data['pool']} --mountpoint {data['mountpoint']}")
     if data.get("removal_status"):
         print(f"  {data['removal_status']}")
     if data.get("replace_status"):
         print(f"  {data['replace_status']}")
+    if data.get("add_status"):
+        print(f"  {data['add_status']}")
     if data.get("relayout_status"):
         print(f"  {data['relayout_status']}")
     if data.get("conversion_status"):
         print(f"  {data['conversion_status']}")
     if data.get("scrub_due"):
-        print(f"  run scrub: zones {', '.join(str(idx) for idx in data['scrub_due'])} were being written to when the power failed "
-              "while they lacked a drive")
+        zones = data["scrub_due"]
+        print(f"  run scrub: files in zone{'s' * (len(zones) > 1)} {', '.join(map(str, zones))} can be damaged, because the pool was started after a power failure or "
+              "after too many drives had dropped out, or without a drive that can have newer data")
     for d in data["drives"]:
         print(f"  drive {d['drive_id']} {d['path']} size={_fmt_gib(d['size_bytes'])} {d['status']}")
+        for note in ("look_alike", "left_out"):
+            if d.get(note):
+                print(f"    {d[note]}")
     for z in data["zones"]:
         print(
             f"  zone z{z['zone_idx']:02d} {z['md_path']} ({z['real_dev']}) "
             f"{z['raid_level']}x{z['raid_devices']} degraded={z['degraded']} sync={z['sync_action']}"
         )
+        for note in ("identity_error", "failure"):
+            if z.get(note):
+                print(f"    {z[note]}")
 
 
 def _add_drive_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -190,8 +204,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--pool", required=True)
         if name == "assemble":
             sp.add_argument("--mountpoint", required=True)
-            sp.add_argument("--without-missing", action="store_true", help="After a power failure, also start zones whose missing "
-                            "drive was in service then; blocks that were being written may be damaged")
+            sp.add_argument("--without-missing", action="store_true", help="Do not wait for missing drives, and also start "
+                            "zones whose newest data may be on them; what only they have is lost")
         if name in ("reprotect", "relayout"):
             sp.add_argument("--margin", type=float, default=DEFAULT_REBUILD_MARGIN)
 
@@ -268,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_destroyed(res)
     else:
         _print_status(res)
-        for warning in [*res.get("power_cut_warnings", []), *res.get("alias_warnings", [])]:
+        for warning in [*res.get("power_cut_warnings", []), *res.get("alias_warnings", []), *filter(None, [res.get("record_error")])]:
             print(warning, file=sys.stderr)
     if not args.json:
         _print_timers(res)

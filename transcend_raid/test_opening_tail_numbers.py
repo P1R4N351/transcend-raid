@@ -55,13 +55,12 @@ class World:
 
     def open(self, state):
         helpers = {"save_state": lambda *_: self.saves.append(copy.deepcopy(state)),
-                   "ensure_tail_partition": ops._ensure_tail_partition, "active_md_members": self.kernel.active}
+                   "ensure_tail_partition": ops._ensure_tail_partition, "active_md_members": self.kernel.active, "drive_present": lambda path: True}
         journal = state["pending_add"]
         with ExitStack() as stack:
             self.kernel.patches(stack)
-            stack.enter_context(mock.patch.object(ext, "_slot_step"))
             ext._unlock_step(state=state, step=journal["steps"][0], journal=journal, new_part="/dev/loop3p2", state_dir="/tmp",
-                             pool=POOL, helpers=helpers, online={})
+                             pool=POOL, helpers=helpers)
 
     def load(self):
         """The last saved state, with its paths refreshed from the partitions the kernel shows, as every command

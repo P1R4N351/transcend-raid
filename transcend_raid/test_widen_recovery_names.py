@@ -2,6 +2,7 @@
 import os
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -15,6 +16,7 @@ import transcend_recovery_identity as identity
 import transcend_recovery_names as names
 import transcend_remove_resume as removal
 import transcend_replace_journal as replacing
+import transcend_sys as storage
 
 MIB = 1024 * 1024
 
@@ -47,23 +49,32 @@ class WidenRecoveryNamesTests(TestCase):
         return dict(drive_id=f"d{i}", path=f"/dev/loop{i}", serial=f"serial{i}", status="online" if i < 2 else "failed",
                     size_bytes=128*MIB, partitions=[p])
 
+    def nothing_detached(self, argv, check):
+        self.assertIn(argv[2], [os.path.realpath(zone["md_path"]) for zone in self.state["zones"]])
+        self.assertEqual((argv[:2], argv[3:], check), (["mdadm", "--manage"], ["--fail", "detached", "--remove", "detached"], False))
+
     def mock(self, obj, key, **kw):
         return self.stack.enter_context(patch.object(obj, key, **kw))
 
     def configure_operations(self):
+        self.mock(storage, "MD_SYSFS", new=Path("/dev/null"))  # never the arrays of the machine that runs the tests
+        self.mock(ext, "partlabel_path", return_value=None)  # nor its disks
+        self.mock(ext, "run_cmd", side_effect=self.nothing_detached)
+        self.mock(ext, "stop_md_zone", side_effect=lambda _: self.actions.append("stop"))
+        self.mock(ext, "md_member_role", side_effect=lambda _real, part: "in_sync" if part in self.active else None)
         for module in (ops, ext):
             self.mock(module, "validate_target_device", return_value=("/dev/loop4",128*MIB,"serial4"))
             self.mock(module, "write_gpt_partitions", return_value=["/dev/loop4p1"])
         for key, result in (("pool_lock",nullcontext()),("_load_operational_state",self.state),("_is_mounted",True),
-                            ("verify_add_zones_healthy",None),("_drive_present",False),("_plan_tail_unlocks",([],[])),
+                            ("verify_add_zones_healthy",None),("_drive_present",True),("_plan_tail_unlocks",([],[])),
                             ("btrfs_device_count",3),("btrfs_usage",self.usage),("wait_md_idle",None),
                             ("block_size_bytes",1<<30)):
             self.mock(ops,key,return_value=result)
         self.mock(ext,"_preflight_replace_zones")
         self.mock(ext,"_reconcile_recycled_target",return_value=set())
         self.mock(ops,"_active_md_members",side_effect=lambda *_a, **_k:self.active)
+        self.mock(ops,"md_member_role",side_effect=lambda _real,part:"spare" if part in self.active else None)
         self.mock(ops,"evacuate_btrfs_device",side_effect=self.evacuate)
-        self.mock(ops,"stop_md_zone",side_effect=lambda _:self.actions.append("stop"))
         self.mock(ops,"create_md_zone",side_effect=self.create)
         self.mock(ops,"btrfs_devid",side_effect=lambda *_:self.devid)
         self.mock(ops,"run_cmd",side_effect=self.command)
@@ -114,7 +125,7 @@ class WidenRecoveryNamesTests(TestCase):
 
     def public(self, operator):
         self.before=deepcopy(self.state)
-        common=dict(pool="trtest",state_dir=self.tmp,loop_only=True,force_wipe=True)
+        common=dict(pool="trtest",state_dir=self.tmp,loop_only=True,force_wipe=False)
         if operator=="replace":
             return ops.cmd_replace(old_target="d2",new_device="/dev/loop4",**common)
         return ops.cmd_add(device="/dev/loop4",**common)
@@ -206,24 +217,37 @@ class WidenRecoveryNamesTests(TestCase):
         for drive in self.state["drives"][2:4]:
             self.assertEqual(drive["partitions"][0]["recovery_name"]["devid"],19)
 
-    def test_legacy_completed_widen_without_a_saved_successor_stays_critical_after_assemble(self):
+    def test_assemble_puts_right_a_completed_widen_whose_successor_an_earlier_version_did_not_save(self):
+        self.unsaved_successor(registered=True)
+
+    def test_it_stays_critical_when_btrfs_does_not_use_the_array(self):
+        self.unsaved_successor(registered=False)
+
+    def unsaved_successor(self, registered):
         original = [deepcopy(d["partitions"][0]["recovery_name"]) for d in self.state["drives"][2:4]]
         self.public("add")
         for drive, stale in zip(self.state["drives"][2:4], original):
-            drive["partitions"][0]["recovery_name"] = stale
+            drive["partitions"][0]["recovery_name"] = dict(stale)
         self.mock(ops,"load_state",return_value=self.state)
         self.mock(ops,"_resolve_zone_parts",return_value=list(self.active))
         self.mock(ops,"refresh_device_paths")
         self.mock(ops,"assemble_owned_zone",return_value="/dev/md120")
         self.mock(ops,"_scan_and_mount_pool",return_value="fs")
         self.mock(alias,"read_md_state",side_effect=self.live)
+        self.mock(names,"read_md_state",side_effect=self.live)
+        if not registered:
+            self.mock(removal,"btrfs_device_list",return_value=[(self.devid,"/dev/md121")])
         exists=os.path.exists
         self.mock(alias.os.path,"exists",side_effect=lambda path: path in self.active or exists(path))
         identity.quarantine._holders.side_effect=lambda path: {"md120"} if path in self.active else set()
         result=ops.cmd_assemble(pool="trtest",mountpoint="/pool",state_dir=self.tmp,loop_only=True)
-        self.assertEqual(result["state"],"CRITICAL")
-        self.assertTrue(any("recorded recovery identity" in message for message in result["alias_warnings"]))
-        self.assertEqual([d["partitions"][0]["recovery_name"] for d in self.state["drives"][2:4]],original)
+        self.assertEqual(result["state"],"PROTECTED" if registered else "CRITICAL")
+        for words in ("recorded recovery identity","could not be put right"):  # what is right now is no warning any more
+            self.assertEqual(any(words in message for message in result.get("alias_warnings",[])),not registered)
+        self.assertNotIn(self.uuid,[record["recovery_uuid"] for record in original])
+        expected=[dict(record,recovery_uuid=self.uuid,devid=self.devid) for record in original] if registered else original
+        for state in (self.state,self.saved[-1]):
+            self.assertEqual([d["partitions"][0]["recovery_name"] for d in state["drives"][2:4]],expected)
 
     def test_changed_online_device_id_refuses_before_resize(self):
         self.usage["used_bytes"]=4*64*MIB
@@ -243,7 +267,8 @@ class WidenRecoveryNamesTests(TestCase):
         second=dict(self.zone,zone_idx=1,md_path="/dev/md/trtest_z1",members=[self.zone["members"][0],member])
         self.state["zones"].append(second)
         ext.write_gpt_partitions.return_value=["/dev/loop4p1","/dev/loop4p2"]
-        with patch.object(ext,"_replace_zone_slot",side_effect=ops.TranscendSysError("interrupted slot")):
+        order=[dict(kind="widen",zone_idx=0,part_num=1),dict(kind="slot",zone_idx=1,part_num=2)]  # as an earlier version saved it
+        with patch.object(ext,"_journal_steps",return_value=order),patch.object(ext,"_replace_zone_slot",side_effect=ops.TranscendSysError("interrupted slot")):
             with self.assertRaisesRegex(ops.TranscendSysError,"interrupted slot"):
                 self.public("replace")
         self.assertTrue(self.saved)
@@ -333,7 +358,7 @@ class WidenRecoveryNamesTests(TestCase):
         else:
             self.active.discard("/dev/loop1p1")
         return ops.cmd_replace(old_target="d1", new_device="/dev/loop4", pool="trtest", state_dir=self.tmp,
-                               loop_only=True, force_wipe=True)
+                               loop_only=True, force_wipe=False)
 
     def receipts(self, state=None):
         return [d["partitions"][0]["recovery_name"] for d in (state or self.state)["drives"][2:4]]
@@ -355,9 +380,71 @@ class WidenRecoveryNamesTests(TestCase):
             identity.verify_device(self.state, self.zone, receipt, self.zone["md_path"], self.uuid,
                                    ops._active_md_members, registered=True)
 
+    def test_the_zone_that_a_command_has_begun_to_widen_need_not_be_as_it_was_saved(self):
+        """The array is the widened one by now, and the pool's file gets that when the step ends. Until then the command has to be able to go on, and status must
+        not call the zone missing. Every other zone is still as it was saved."""
+        live, step = {"present": True, "real_dev": "/dev/md0", "level": "raid5", "raid_disks": 3}, {"kind": "widen", "zone_idx": 0, "part_num": 1}
+        def error(**journal):
+            state = dict(self.state, **({"pending_add": {"steps": [], "done": [], **journal}} if journal else {}))
+            return names.completed_identity_error(state, self.zone, live)
+        for journal in ({}, {"steps": [step]}, {"steps": [dict(step, widen={"phase": "created"})], "done": [0]}, {"steps": [dict(step, zone_idx=1, widen={"phase": "created"})]}):
+            with self.subTest(journal):
+                self.assertIn("live MD geometry differs from the saved zone", error(**journal) or "")
+        self.assertIsNone(error(steps=[dict(step, zone_idx=1), dict(step, widen={"phase": "created"})]))
+
+    def two_disks(self):
+        """The command was run with d4 first, and then with d5. Returns the slices of both."""
+        for i in (4, 5):
+            self.state["drives"].append(dict(drive_id=f"d{i}", path=f"/dev/loop{i}", status="online", partitions=[
+                dict(part_num=1, partuuid=f"guid-d{i}", part_path=f"/dev/loop{i}p1", start_byte=4*MIB, span_bytes=64*MIB, zone_idx=None)]))
+        return [dict(drive_id=f"d{i}", part_num=1, part_path=f"/dev/loop{i}p1") for i in (4, 5)]
+
+    def receipt_disks(self):
+        return [sorted(set(d["partitions"][0]["recovery_name"]["parts"]) - {"d0", "d1", "d2", "d3"}) for d in self.state["drives"][2:4]]
+
+    def goes_on_with_d5(self, *steps, widen=None):
+        """The rest of the command, which began with d4. Returns the drives that the zone had in the pool's file when d5 took over."""
+        journal, before = dict(old_id=None, new_id="d5", previous_ids=["d4"], done=[], steps=list(steps)), []
+        def slot(*, z, giver, new_id, new_part, **_):
+            before.extend(m["drive_id"] for m in self.saved[-1]["zones"][0]["members"])
+            z["members"] = [dict(m, drive_id=new_id, part_path=new_part) if m["drive_id"] == giver else m for m in z["members"]]
+        helpers = dict(save_state=lambda *_: self.saved.append(deepcopy(self.state)), widen_existing_zone=widen, active_md_members=None)
+        with patch.object(ext, "_occupants_online", return_value={"d4": True}), patch.object(ext, "_drop_unrecorded"), patch.object(ext, "_slot_step", side_effect=slot), \
+             patch.object(ext, "_lost_member", return_value=None), patch.object(ext, "run_cmd"), patch.object(ext, "md_member_role", return_value="in_sync"):
+            ext._apply_replace_zones(pool="trtest", state=self.state, journal=journal, parts=["/dev/loop5p1"], drive_rec=self.state["drives"][5], state_dir=self.tmp, helpers=helpers)
+        self.assertEqual([m["drive_id"] for m in self.state["zones"][0]["members"]], ["d0", "d1", "d5"])
+        self.assertEqual((journal["done"], self.saved[-1]), ([0], self.state))
+        return before
+
+    def test_the_receipts_follow_a_widening_to_another_disk(self):
+        """The first disk's slice leaves as long as no data is on it. Otherwise the widening ends with it, and the next disk takes its place over. When that is
+        cut off, the pool's file already has the zone as it is."""
+        first, _second = self.two_disks()
+        begun = names.begin_widen(self.state, self.zone, [*self.zone["members"], first], self.zone["md_path"], lambda *_a, **_k: self.active, True)
+        self.assertEqual(begun["parts"], {"d0": "guid-d0", "d1": "guid-d1", "d4": "guid-d4"})
+        before = deepcopy(self.state)
+        def widen(*, state, z, new_drive_id, new_part_path, new_part_num, progress, **_):
+            z["members"].append(dict(drive_id=new_drive_id, part_path=new_part_path, part_num=new_part_num))
+            for part in names._receipt_parts(state, z):
+                part["recovery_name"]["parts"].update(progress["transition"]["parts"])
+            return True
+        for in_use, receipts, at_takeover in ((False, ["d5"], []), (True, ["d4", "d5"], ["d0", "d1", "d4"])):
+            self.state.clear(); self.state.update(deepcopy(before))
+            step = dict(kind="widen", zone_idx=0, part_num=1, widen=dict(path="recreate", phase="created", new_id="d4", transition=deepcopy(begun)))
+            with self.subTest(in_use=in_use), patch.object(ext, "_earlier_slice_in_use", return_value=in_use):
+                self.assertEqual(self.goes_on_with_d5(step, widen=widen), at_takeover)
+                self.assertEqual(self.receipt_disks(), [receipts, receipts])
+
+    def test_the_receipts_follow_a_place_that_an_earlier_disk_had_taken(self):
+        """The first disk had widened the zone before the command went on with the next one."""
+        self.zone["members"].append(self.two_disks()[0])
+        self.saved.append(deepcopy(self.state))
+        self.assertEqual(self.goes_on_with_d5(dict(kind="widen", zone_idx=0, part_num=1)), ["d0", "d1", "d4"])
+        self.assertEqual(self.receipt_disks(), [["d5"], ["d5"]])
+
     def test_online_replace_of_an_enrolled_member_carries_both_receipts_to_its_slot(self):
         self.check_enrolled_replacement(online=True)
-        self.assertIn(("mdadm", "--manage", self.zone["md_path"], "--replace", "/dev/loop1p1", "--with",
+        self.assertIn(("mdadm", "--manage", self.zone["md_path"], "--add", "/dev/loop4p1", "--replace", "/dev/loop1p1", "--with",
                        "/dev/loop4p1"), self.actions)
 
     def test_replace_of_a_missing_enrolled_member_carries_both_receipts_to_its_slot(self):
@@ -402,16 +489,15 @@ class WidenRecoveryNamesTests(TestCase):
     def test_resumed_slot_replace_cut_after_the_exchange_carries_both_receipts(self):
         cut = []
         def settle(real):
-            if not cut:
+            if not cut and "/dev/loop4p1" in self.active:
                 cut.append(real)
                 raise ops.TranscendSysError("cut after the exchange")
-        self.mock(ext, "md_member_role", side_effect=lambda _real, part: "in_sync" if part in self.active else None)
         self.mock(ext, "wait_md_idle", side_effect=settle)
         self.mock(ext, "run_cmd", side_effect=self.slot_command)
         ops._drive_present.return_value = True
         ext._reconcile_recycled_target.return_value = set(self.active)
         common = dict(old_target="d1", new_device="/dev/loop4", pool="trtest", state_dir=self.tmp,
-                      loop_only=True, force_wipe=True)
+                      loop_only=True, force_wipe=False)
         with self.assertRaisesRegex(ops.TranscendSysError, "cut after the exchange"):
             ops.cmd_replace(**common)
         self.assertEqual([m["drive_id"] for m in self.zone["members"]], ["d0", "d1"])

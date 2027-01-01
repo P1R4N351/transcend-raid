@@ -578,7 +578,7 @@ class RefusalTests(ConvertCase):
 
     def test_the_room_is_counted_on_the_zones_as_they_are_and_not_on_a_fresh_plan(self):
         with pool(redundancy="ddr") as world:
-            rest = 2 * tm.compute_zone_usable(64 * MIB, "raid6", 4)  # zone 2 is emptied into the other two first
+            rest = int(2 * tm.compute_zone_usable(64 * MIB, "raid6", 4) * tm.DEFAULT_REBUILD_MARGIN)  # zone 2 is emptied into the other two first
             world.enter_context(patch.object(ops, "btrfs_usage", side_effect=lambda _m: {"used_bytes": used}))
             used = rest + 1
             with self.assertRaisesRegex(TranscendSysError, rf"^cannot convert trtestrestart to sdr: insufficient room on the way: used={used} room={rest}$"):
@@ -587,6 +587,43 @@ class RefusalTests(ConvertCase):
             used = rest
             world.convert("sdr")
             self.assert_converted(world, "sdr", SINGLE_AGAIN)
+
+    def test_free_ends_give_no_room(self):
+        """The drives have free ends that no zone uses. New drives of these sizes would get zones there."""
+        shapes = (DOUBLE[1], DOUBLE[2], SINGLE[3])  # while zone 0 is built again; zone 3 leaves the pool at the end
+        most = int(sum(tm.compute_zone_usable(64 * MIB, level, len(members)) for level, members in shapes) * tm.DEFAULT_REBUILD_MARGIN)
+        for extra in (0, 1):
+            with self.subTest(extra=extra), pool() as world:
+                for drive in world.saved["drives"]:
+                    drive["size_bytes"] += 20 * 64 * MIB
+                self.checked(world, most + extra)
+                if not extra:
+                    world.convert("ddr")
+                    self.assertEqual((world.saved["redundancy"], geometry(world)), ("ddr", DOUBLE))
+                    continue
+                before = deepcopy(world.saved)
+                with self.assertRaisesRegex(TranscendSysError, rf"^cannot convert {POOL} to ddr: insufficient room on the way: used={most + 1} room={most}$"):
+                    world.convert("ddr")
+                self.assertEqual((world.saved, world.effects), (before, []))
+
+    def test_an_interrupted_repair_needs_room_for_a_zone_that_only_lacks_a_slice(self):
+        """Zone 2 has double redundancy already, and holds less than the pool's redundancy would allow. Zone 1 lacks a slice of a drive that the others use."""
+        shapes = (SINGLE[0], DOUBLE[2], SINGLE[3])
+        most = int(sum(tm.compute_zone_usable(64 * MIB, level, len(members)) for level, members in shapes) * tm.DEFAULT_REBUILD_MARGIN)
+        with ExitStack() as stack:
+            world = self.killed(stack, "ddr", ("save", None, None), occurrence=1)
+            for drive in world.saved["drives"]:
+                drive["size_bytes"] += 20 * 64 * MIB
+            world.arrays[1]["members"].discard(slice_path(1, 1))
+            world.kill_after = 0
+            with self.assertRaises(PowerLoss):
+                world.reprotect()
+            self.assertEqual((world.journal()["zone_idx"], world.journal()["phase"], geometry(world)[2]), (1, "evacuate", DOUBLE[2]))
+            world.effects.clear()
+            self.checked(world, most + 1)
+            with self.assertRaisesRegex(TranscendSysError, rf"^insufficient evacuation headroom in {POOL}: used={most + 1} ceiling={most}; the conversion is pending, 1 of 4 zones"):
+                world.convert("ddr")
+            self.assertEqual(world.effects, [("save", None, None)], "nothing was moved, and the repair's journal is withdrawn")
 
     def test_the_headroom_is_checked_again_before_every_evacuation(self):
         with pool() as world:
@@ -649,7 +686,7 @@ class RefusalTests(ConvertCase):
         for key, value, words in (("pending_reprotect", {"zone_idx": 2, "phase": "clear"}, "^pending zone reprotection; run reprotect first"),
                                   (journaling.KEY, {"zone_idx": 1, "pieces": [{"zone_idx": 4}], "done": [], "phase": "planned"},
                                    "^pending split of zone 1 into zones 4"),
-                                  ("pending_reclaim", {"zone_idx": 1}, "^pending released-slice recovery")):
+                                  ("pending_reclaim", {"zone_idx": 1}, "^a repair of zone 1 is unfinished: run reprotect first$")):
             with self.subTest(key), pool() as world:
                 world.saved[key] = value
                 with self.assertRaisesRegex(TranscendSysError, words):
@@ -923,10 +960,41 @@ class OpeningAfterConversionTests(ConvertCase):
             world.enter_context(patch.object(ops, "plan_upper_bands", plan))
             world.enter_context(patch.object(ops, "save_state", save))
             world.convert("sdr")
+            self.assertEqual(saves.pop(0), ("sdr", ALL), "before it begins, to check the names")
             at = saves.index(("sdr", ALL))
             self.assertEqual(saves[at - 1], ("sdr", {"target": "sdr"}, None))
             self.assertEqual(saves[at + 1], ("sdr", None, {"zone_idx": None, "phase": "cleared", "pieces": [piece], "done": []}))
             self.assertEqual((world.opened.call_count, world.saved["next_zone_idx"]), (1, 10))
+
+    def test_a_new_zone_whose_name_is_taken_stops_the_conversion_before_it_begins(self):
+        with pool(redundancy="ddr") as world:
+            world.enter_context(patch.object(ops, "plan_upper_bands", lambda state, online, _cut: [{"zone_idx": 9, "for": state["redundancy"], "on": [d.drive_id for d in online]}]))
+            check = world.enter_context(patch.object(ops.rebuild_alias, "require_unused_names", side_effect=TranscendSysError("the name is taken")))
+            before = deepcopy(world.saved)
+            with self.assertRaisesRegex(TranscendSysError, "^the name is taken$"):
+                world.convert("sdr")
+            check.assert_called_once_with(POOL, [{"zone_idx": 9, "for": "sdr", "on": ALL}])
+            self.assertEqual((world.effects, world.saved), ([], before))
+            check.side_effect = None
+            world.convert("sdr")
+            self.assertEqual((world.saved["redundancy"], check.call_count), ("sdr", 2))
+
+    def test_the_names_are_looked_at_again_after_an_interruption(self):
+        """Disks of an earlier pool can have been attached since."""
+        for name, times in (("require_unused_names", 2), ("require_own_names", 2)):
+            with self.subTest(name=name), pool(kill_after=12, redundancy="ddr") as world:
+                world.enter_context(patch.object(ops, "plan_upper_bands", lambda state, online, _cut: [{"zone_idx": 9}]))
+                check = world.enter_context(patch.object(ops.rebuild_alias, name))
+                with self.assertRaises(PowerLoss):
+                    world.convert("sdr")
+                world.reboot()
+                check.side_effect = TranscendSysError("the name is taken")
+                with self.assertRaisesRegex(TranscendSysError, "^the name is taken; the conversion is pending, 1 of 3 zones have the new redundancy: finish it with"):
+                    world.convert("sdr")
+                self.assertEqual((world.saved[convert.KEY], world.opened.call_count, check.call_count), ({"target": "sdr"}, 0, times))
+                check.side_effect = None
+                world.convert("sdr")
+                self.assertEqual((world.saved["redundancy"], world.opened.call_count, check.call_count), ("sdr", 1, times + 1), "once for each run")
 
     def test_a_mirror_that_had_to_leave_is_opened_again_on_the_partitions_it_had(self):
         with pool() as world:
@@ -986,15 +1054,14 @@ class ReportTests(unittest.TestCase):
                                 ("_collect_zone_views", lambda *_a: ([], 0, 0)), ("_collect_drive_views", lambda _d: ([], []))):
                 stack.enter_context(patch.object(ops, name, value))
             self.view = stack.enter_context(patch.object(ops, "relayout_view", return_value={"splits": []}))
-            self.lock = stack.enter_context(patch.object(ops, "_pool_operation_active", return_value=active))
+            stack.enter_context(patch.object(ops, "_pool_operation_active", return_value=active))
             return ops.cmd_status(pool="trtest", state_dir="/s", loop_only=True)
 
     def test_status_reports_a_pending_conversion_and_plans_no_splits_meanwhile(self):
         plain = {"pool": "trtest", "redundancy": "sdr", "mountpoint": "/m", "drives": [], "unprotected_tails": [],
                  "zones": [{"zone_idx": 0, "raid_level": "raid5", "raid_devices": 4, "usable_bytes": 1}]}
-        status = self.status(plain, False)
-        self.assertEqual((status["conversion_status"], status["relayout"]), (None, {"splits": []}))
-        self.lock.assert_not_called()
+        status = self.status(plain, True)
+        self.assertEqual((status["conversion_status"], status["conversion_in_progress"], status["relayout"]), (None, None, {"splits": []}))
         status = self.status(dict(plain, pending_conversion={"target": "ddr"}), True)
         self.assertEqual((status["pending_conversion"], status["conversion_in_progress"], status["relayout"]), ({"target": "ddr"}, True, None))
         self.assertIn("0 of 1 zones", status["conversion_status"])
@@ -1025,7 +1092,7 @@ class MonitorTests(unittest.TestCase):
 
     def monitor(self, *looks, after=None):
         """What monitor does when status answers with these, one after the other."""
-        with patch.object(ops, "cmd_status", side_effect=[dict(self.BASE, **look) for look in looks]) as status, \
+        with patch.object(ops, "cmd_status", side_effect=[dict(self.BASE, **look) for look in looks]) as status, patch.object(ops, "_note_use"), \
                 patch.object(ops, "cmd_reprotect", return_value=dict(self.BASE, **(after or {}))) as reprotect:
             result = ops.cmd_monitor(pool="trtest", state_dir="/s", loop_only=True)
         self.assertEqual(status.call_count, len(looks))
@@ -1090,7 +1157,7 @@ class WidenTests(unittest.TestCase):
             with self.subTest(level=level, width=width):
                 ext._widen_step(state={"redundancy": "sdr", "mountpoint": "/m"}, z={"raid_level": level, "raid_devices": width}, step={"part_num": 1},
                                 journal={"new_id": "d9"}, new_part="/dev/x", state_dir="/s", pool="p",
-                                helpers={"save_state": Mock(), "widen_existing_zone": widen}, online={})
+                                helpers={"save_state": Mock(), "widen_existing_zone": widen})
                 self.assertEqual(widen.call_args.kwargs["redundancy"], redundancy)
 
 
@@ -1109,6 +1176,7 @@ class WidenTests(unittest.TestCase):
                     plans[reach, bool(pending)] = ([(z["start_byte"] // MIB, z["member_ids"]) for z in zones], sorted({t["drive_id"] for t in tails}))
         self.assertEqual(plans[192, False][0], [(68, ["d3", "d4", "new"]), (132, ["d3", "d4", "new"])], "without a conversion the new drive's bands are opened")
         self.assertEqual((plans[64, True], plans[192, True]), (([], ["d3", "d4"]), ([], ["d3", "d4", "new"])))
+        self.assertEqual(plans[64, False], ([], ["d3", "d4"]), "nor is a band that it does not reach")
 
 
 class UsableSliceTests(unittest.TestCase):

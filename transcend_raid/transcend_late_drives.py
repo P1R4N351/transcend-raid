@@ -11,6 +11,7 @@ import time
 from transcend_sys import TranscendSysError
 
 LABELS = Path("/dev/disk/by-partlabel")
+GUIDS = Path("/dev/disk/by-partuuid")
 DEFAULT_WAIT_S, MAX_WAIT_S = 30, 3600
 
 
@@ -22,10 +23,16 @@ def wait_seconds():
     return int(raw)
 
 
+def _link(state, drive, part):
+    """udev's link to one of the pool's partitions. An old disk can have its label (transcend_sys.is_strange), so the PARTUUID counts where one
+    was saved."""
+    return GUIDS / part["partuuid"].lower() if part.get("partuuid") else LABELS / f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}"
+
+
 def absent(state):
     """The drives in service of which udev has not found a partition."""
     return [drive["drive_id"] for drive in state["drives"] if drive["status"] == "online" and drive["partitions"]
-            and not any((LABELS / f"{state['pool']}_{drive['drive_id']}_p{part['part_num']}").exists() for part in drive["partitions"])]
+            and not any(_link(state, drive, part).exists() for part in drive["partitions"])]
 
 
 def wait(state, seconds):
