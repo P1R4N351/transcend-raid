@@ -14,6 +14,7 @@ The import changes no behaviour except the device guard:
 | --- | --- |
 | `SKILL.md` and `SKILL.executive.md` are left out. `README.md` and `docs/OPERATIONS.md` replace them, and `test_bare_recovery.py` reads the recovery procedure from `README.md`. | They are written for an internal index. |
 | Comments, docstrings, test names and three test file names lose internal references. | They point to a tracker that is not public. |
+| One check in `test_code_hygiene.py` is left out. | It only concerns the internal source. |
 | The device guard admits NVMe (`/dev/nvme*`) and virtio (`/dev/vd*`) disks, and refuses every md array (`/dev/md*`) instead of `/dev/md0` only. The refusal of one internal array's drive model is removed. | The internal guard protects one host's system disks and would refuse ordinary NVMe pools. On an appliance the middleware already refuses boot and ZFS disks before it calls the tool. |
 
 Packaging in this repository:

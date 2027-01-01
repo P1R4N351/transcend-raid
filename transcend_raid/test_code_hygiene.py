@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-enforcing hygiene checks: function length, forbidden dynamic exec, uncleaned credits, needles and the names they use, and doc hash."""
+"""Self-enforcing hygiene checks: function length, forbidden dynamic exec, needles and the names they use, and doc hash."""
 import ast
 import builtins
 import hashlib
@@ -13,13 +13,6 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 FUNC_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(")
 DYN_EXEC_RE = re.compile(r"(?<![.\w])(?:eval|exec)\s*\(")
-# Built piecewise so this guard file never triggers export-sweep matches on itself.
-PRIVATE_RE = re.compile(
-    r"(?i)\b(?:" + "cp" + "cs" + "|" + "gp" + "cs" + "|" + "gpt" + "pcs" + r")-[0-9a-f]{6,}\b"
-    r"|" + "pira" + "nesi" + r"@" + r"bajaj\.com"
-    r"|" + "git" + "ea" + r"\." + "tail8d" + "99b6"
-    r"|\b(?:" + "ct" + "1914" + "|" + "bran" + "ch-pri" + "me" + "|" + "code-" + "caul" + "dron" + "|" + "true" + "blue" + r")\b"
-)
 
 
 def _long_functions(path: pathlib.Path, max_lines: int = 40) -> list[tuple[str, int]]:
@@ -177,18 +170,6 @@ class CodeHygieneTests(unittest.TestCase):
                     dyn_hits.append((path.name, idx, line.strip()))
         self.assertEqual(long_fns, [])
         self.assertEqual(dyn_hits, [])
-
-    def test_no_internal_session_credits_or_private_identifiers(self):
-        is_collective = (HERE / "SKILL.md").is_file()
-        allowed = "cp" + "cs" + "-b18e101"
-        hits = []
-        for path in sorted(HERE.glob("*.py")):
-            for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                for m in PRIVATE_RE.finditer(line):
-                    if is_collective and m.group(0).lower() == allowed:
-                        continue
-                    hits.append((path.name, idx, m.group(0), line.strip()[:120]))
-        self.assertEqual(hits, [])
 
     def test_mutation_needles_are_unique_and_syntactically_valid(self):
         faults = _planted_faults()
